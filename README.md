@@ -40,17 +40,20 @@ papertiger/papertiger-release.json
 Then run the extracted `papertiger/bin/papertiger install`
 (`bin\papertiger.exe` on Windows). It checks every file against
 `papertiger-release.json`, the release's SHA-256 manifest, and writes exact
-copies to three targets: `~/.claude/skills/papertiger` for Claude Code,
+copies to five targets: `~/.claude/skills/papertiger` for Claude Code,
 `~/.agents/skills/papertiger` for Codex, Pi, Cursor, OMP, OpenCode and other
-harnesses that read the shared Agent Skills directory, and the two executables
-into `~/.local/bin` for harnesses that load no skills, such as headless
-workers. That directory must be on PATH. `--skills-dir <dir>` (repeatable) and
-`--bin-dir <dir>` name the targets instead of these defaults. Start a fresh
-agent session. No shell profile, AGENTS.md edit or per-project installation
-is needed. Skill descriptions support automatic selection; they do not
-guarantee a model will choose the tool on every request. A synced skill does
-not bring a native executable to a remote or cloud environment: install there
-separately.
+harnesses that read the shared Agent Skills directory,
+`~/.gemini/skills/papertiger` for Gemini CLI,
+`~/.gemini/config/plugins/papertiger` as a global Antigravity plugin (with
+skills, always-on rules, and a `SessionStart` context hook), and the two
+executables into `~/.local/bin` for harnesses that load no skills, such as
+headless workers. That directory must be on PATH. `--skills-dir <dir>`
+(repeatable), `--bin-dir <dir>`, and `--plugin-dir <dir>` name the targets
+instead of these defaults. Start a fresh agent session. No shell profile,
+AGENTS.md edit or per-project installation is needed. Skill descriptions support
+automatic selection; they do not guarantee a model will choose the tool on every
+request. A synced skill does not bring a native executable to a remote or cloud
+environment: install there separately.
 
 Copies are never links. `install` refuses a target that is a symbolic link or
 junction; `--replace-links` replaces the link with a copy and leaves its
@@ -140,7 +143,7 @@ index entry with `git rm --cached -- <path>`, preserving the local file.
   and is refused inside a detected harness, so an agent that inherits the
   operator's shell is never recorded as the operator; `runtime` is reserved
   for transitions the tool performs itself. The harness (Claude Code, Codex,
-  pi, OpenCode, Cursor) and its session come from the environment, as does
+  pi, OpenCode, Cursor, Antigravity, Gemini CLI) and its session come from the environment, as does
   Claude Code's reasoning effort. An agent launched inside another agent's
   shell also inherits the outer agent's session variable; when several are
   visible, the nearest harness process above the command (found from the

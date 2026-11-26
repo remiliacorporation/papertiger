@@ -234,6 +234,50 @@ fn install_refuses_a_linked_target_unless_asked_to_replace_it() {
     assert_eq!(std::fs::read(shared.join("SKILL.md")).unwrap(), b"shared\n");
 }
 
+#[test]
+fn install_defaults_include_claude_agents_gemini_local_bin_and_agy_plugin() {
+    let sandbox = TestDirectory::new("install-defaults");
+    let source = release(&sandbox.0.join("release"), "skill defaults\n");
+    let home = sandbox.0.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    let out = support::papertiger_command(source.join(format!("bin/papertiger{EXE}")))
+        .env(var, &home)
+        .arg("install")
+        .output()
+        .unwrap();
+    assert_success(&out);
+    for rel in [
+        ".claude/skills/papertiger/SKILL.md",
+        ".agents/skills/papertiger/SKILL.md",
+        ".gemini/skills/papertiger/SKILL.md",
+        ".gemini/config/plugins/papertiger/skills/papertiger/SKILL.md",
+    ] {
+        assert_eq!(
+            std::fs::read(home.join(rel)).unwrap(),
+            b"skill defaults\n",
+            "missing default install target {rel}"
+        );
+    }
+    for rel in [
+        ".gemini/config/plugins/papertiger/plugin.json",
+        ".gemini/config/plugins/papertiger/hooks.json",
+        ".gemini/config/plugins/papertiger/hook.mjs",
+        ".gemini/config/plugins/papertiger/rules/AGENTS.md",
+        ".gemini/config/plugins/papertiger/assets/logo.svg",
+        ".gemini/config/plugins/papertiger/skills/papertiger/references/agent_integration.md",
+    ] {
+        assert!(home.join(rel).is_file(), "missing plugin file {rel}");
+    }
+    assert!(home.join(format!(".local/bin/papertiger{EXE}")).is_file());
+    let check = support::papertiger_command(source.join(format!("bin/papertiger{EXE}")))
+        .env(var, &home)
+        .args(["install", "--check"])
+        .output()
+        .unwrap();
+    assert_success(&check);
+}
+
 /// A path as cmd.exe parses it: forward slashes would read as switches.
 #[cfg(windows)]
 fn native(path: &Path) -> String {

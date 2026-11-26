@@ -27,17 +27,25 @@ const BINARIES: [&str; 2] = ["papertiger", "papertiger-mise"];
 /// Differences listed per target before the rest are counted.
 const SHOWN_DIFFERENCES: usize = 6;
 
+const AGY_PLUGIN_HOOKS: &str = include_str!("../templates/agy_plugin/hooks.json");
+const AGY_PLUGIN_HOOK_JS: &str = include_str!("../templates/agy_plugin/hook.mjs");
+const AGY_PLUGIN_RULES: &str = include_str!("../templates/agy_plugin/rules/AGENTS.md");
+const AGY_PLUGIN_LOGO: &str = include_str!("../templates/agy_plugin/assets/logo.svg");
+
 #[derive(clap::Args)]
 pub(crate) struct InstallArgs {
     /// Only report each target's version and divergence from this release; fails when any target differs
     #[arg(long)]
     check: bool,
-    /// Agent skills directory to hold a papertiger/ copy; repeat for each. With --skills-dir or --bin-dir only the named targets are used (default: ~/.claude/skills, ~/.agents/skills and ~/.local/bin)
+    /// Agent skills directory to hold a papertiger/ copy; repeat for each. With --skills-dir, --bin-dir or --plugin-dir only the named targets are used (default: ~/.claude/skills, ~/.agents/skills, ~/.gemini/skills, ~/.local/bin and ~/.gemini/config/plugins/papertiger)
     #[arg(long = "skills-dir", value_name = "DIR")]
     skills_dirs: Vec<PathBuf>,
     /// Directory on PATH to hold the executables for harnesses that load no skills (default: ~/.local/bin)
     #[arg(long = "bin-dir", value_name = "DIR")]
     bin_dir: Option<PathBuf>,
+    /// Antigravity/Gemini global plugin directory to populate (default: ~/.gemini/config/plugins/papertiger)
+    #[arg(long = "plugin-dir", value_name = "DIR")]
+    plugin_dir: Option<PathBuf>,
     /// Replace a target that is a symbolic link or junction with a copy instead of refusing; the link's destination is left untouched
     #[arg(long)]
     replace_links: bool,
@@ -62,6 +70,12 @@ struct Release {
 enum Kind {
     Skill,
     Bin,
+    Plugin,
+}
+
+enum Source {
+    ReleaseFile(String),
+    Bytes(Vec<u8>),
 }
 
 struct Target {
@@ -110,6 +124,7 @@ pub(crate) fn run(args: &InstallArgs) -> Result<()> {
             match target.kind {
                 Kind::Skill => release.install_skill(&target.path, &state)?,
                 Kind::Bin => release.install_bin(&target.path, &state)?,
+                Kind::Plugin => release.install_plugin(&target.path, &state)?,
             }
         };
         papertiger::outln!("{} {}", label(target), outcome);
@@ -239,11 +254,89 @@ impl Release {
         match target.kind {
             Kind::Skill => self.inspect_skill(&target.path),
             Kind::Bin => self.inspect_bin(&target.path),
+            Kind::Plugin => self.inspect_plugin(&target.path),
         }
+    }
+
+    fn plugin_entries(&self) -> Result<BTreeMap<String, (String, Source)>> {
+        let plugin_json = serde_json::to_vec_pretty(&serde_json::json!({
+            "name": "papertiger",
+            "displayName": "Papertiger",
+            "version": self.version,
+            "description": "SQLite-backed task planning, workspace authority routing, focus triage, and handoff continuity across sessions.",
+            "logo": "assets/logo.svg",
+            "author": {
+                "name": "virtualonno",
+                "url": "https://github.com/virtualonno/papertiger"
+            },
+            "repository": "https://github.com/virtualonno/papertiger",
+            "suggestedPrompts": [
+                "Show current Papertiger focus and in-progress tasks",
+                "Pick the next ready task in Papertiger and start working on it",
+                "Audit Papertiger and reconcile any landed commits"
+            ]
+        }))?;
+        let mut plugin_json_bytes = plugin_json;
+        plugin_json_bytes.push(b'\n');
+
+        let mut entries = BTreeMap::new();
+        for (rel, bytes) in [
+            ("plugin.json", plugin_json_bytes),
+            ("hooks.json", AGY_PLUGIN_HOOKS.as_bytes().to_vec()),
+            ("hook.mjs", AGY_PLUGIN_HOOK_JS.as_bytes().to_vec()),
+            ("rules/AGENTS.md", AGY_PLUGIN_RULES.as_bytes().to_vec()),
+            ("assets/logo.svg", AGY_PLUGIN_LOGO.as_bytes().to_vec()),
+        ] {
+            let digest = papertiger::sha256(&bytes);
+            entries.insert(rel.to_owned(), (digest, Source::Bytes(bytes)));
+        }
+        for rel in ["SKILL.md", "references/agent_integration.md"] {
+            if let Some(digest) = self.files.get(rel) {
+                entries.insert(
+                    format!("skills/papertiger/{rel}"),
+                    (digest.clone(), Source::ReleaseFile(rel.to_owned())),
+                );
+            }
+        }
+        Ok(entries)
+    }
+
+    fn skill_entries(&self) -> BTreeMap<String, (String, Source)> {
+        let mut entries: BTreeMap<String, (String, Source)> = self
+            .files
+            .iter()
+            .map(|(path, digest)| {
+                (
+                    path.clone(),
+                    (digest.clone(), Source::ReleaseFile(path.clone())),
+                )
+            })
+            .collect();
+        entries.insert(
+            MANIFEST.to_owned(),
+            (
+                papertiger::sha256(&self.manifest),
+                Source::Bytes(self.manifest.clone()),
+            ),
+        );
+        entries
     }
 
     /// Compare a skill directory with the release, file by file.
     fn inspect_skill(&self, dir: &Path) -> Result<State> {
+        self.inspect_tree(dir, &self.skill_entries())
+    }
+
+    /// Compare a global Antigravity/Gemini plugin directory with this release.
+    fn inspect_plugin(&self, dir: &Path) -> Result<State> {
+        self.inspect_tree(dir, &self.plugin_entries()?)
+    }
+
+    fn inspect_tree(
+        &self,
+        dir: &Path,
+        expected: &BTreeMap<String, (String, Source)>,
+    ) -> Result<State> {
         match fs::symlink_metadata(dir) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(State::Missing);
@@ -260,23 +353,13 @@ impl Release {
         let mut present = BTreeMap::new();
         let mut differences = Vec::new();
         walk(dir, "", &mut present, &mut differences)?;
-        for (path, digest) in &self.files {
+        for (path, (digest, _)) in expected {
             match present.remove(path) {
                 None => differences.push(format!("missing {path}")),
                 Some(file) if &sha256_file(&file)? != digest => {
                     differences.push(format!("changed {path}"));
                 }
                 Some(_) => {}
-            }
-        }
-        match present.remove(MANIFEST) {
-            None => differences.push(format!("missing {MANIFEST}")),
-            Some(file) => {
-                if fs::read(&file).with_context(|| format!("read {}", file.display()))?
-                    != self.manifest
-                {
-                    differences.push(format!("changed {MANIFEST}"));
-                }
             }
         }
         differences.extend(present.into_keys().map(|path| format!("extra {path}")));
@@ -330,35 +413,68 @@ impl Release {
         let parent = target
             .parent()
             .context("a skill directory target has a parent")?;
-        let work = parent.join(WORK);
-        let kept = sweep(&work)?;
+        self.install_tree(target, &parent.join(WORK), state, &self.skill_entries())
+    }
+
+    fn install_plugin(&self, target: &Path, state: &State) -> Result<String> {
+        let parent = target
+            .parent()
+            .context("a plugin directory target has a parent")?;
+        // Keep transient staging/retired directories outside plugins/ so a host plugin watcher
+        // does not inspect or hold a handle on staging-* while it is renamed into place.
+        let work_root = parent.parent().unwrap_or(parent);
+        self.install_tree(
+            target,
+            &work_root.join(WORK),
+            state,
+            &self.plugin_entries()?,
+        )
+    }
+
+    fn install_tree(
+        &self,
+        target: &Path,
+        work: &Path,
+        state: &State,
+        entries: &BTreeMap<String, (String, Source)>,
+    ) -> Result<String> {
+        let kept = sweep(work)?;
         if matches!(state, State::Current) {
-            return Ok(format!("already current{}", kept_note(&work, kept)));
+            return Ok(format!("already current{}", kept_note(work, kept)));
         }
-        fs::create_dir_all(&work).with_context(|| format!("create {}", work.display()))?;
+        fs::create_dir_all(work).with_context(|| format!("create {}", work.display()))?;
         let stamp = stamp();
         let staging = work.join(format!("staging-{stamp}"));
-        for path in self.files.keys() {
+        for (path, (_, source)) in entries {
             let destination = staging.join(path);
             if let Some(directory) = destination.parent() {
                 fs::create_dir_all(directory)
                     .with_context(|| format!("create {}", directory.display()))?;
             }
-            fs::copy(self.dir.join(path), &destination)
-                .with_context(|| format!("copy {path} to {}", destination.display()))?;
+            match source {
+                Source::ReleaseFile(src_rel) => {
+                    fs::copy(self.dir.join(src_rel), &destination)
+                        .with_context(|| format!("copy {src_rel} to {}", destination.display()))?;
+                }
+                Source::Bytes(bytes) => {
+                    fs::write(&destination, bytes)
+                        .with_context(|| format!("write {}", destination.display()))?;
+                }
+            }
         }
-        fs::write(staging.join(MANIFEST), &self.manifest)
-            .with_context(|| format!("write {}", staging.join(MANIFEST).display()))?;
-        if let State::Differs(differences) = self.inspect_skill(&staging)? {
+        if let State::Differs(differences) = self.inspect_tree(&staging, entries)? {
             bail!(
                 "the staged copy at {} does not match the release: {}; nothing was replaced; inspect the disk, then rerun install",
                 shown(&staging),
                 summarize(&differences)
             );
         }
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+        }
         let retired = work.join(format!("retired-{stamp}"));
         let replaced = self.swap(target, &staging, &retired)?;
-        if let State::Differs(differences) = self.inspect_skill(target)? {
+        if let State::Differs(differences) = self.inspect_tree(target, entries)? {
             bail!(
                 "{} does not match the release after installation: {}; the previous copy is at {}",
                 shown(target),
@@ -367,10 +483,11 @@ impl Release {
             );
         }
         let kept = kept + usize::from(replaced && !remove(&retired));
+        let _ = sweep(work);
         let verb = if replaced { "replaced" } else { "installed" };
         Ok(format!(
             "{verb} with a verified copy{}",
-            kept_note(&work, kept)
+            kept_note(work, kept)
         ))
     }
 
@@ -425,7 +542,7 @@ impl Release {
     fn swap(&self, target: &Path, staged: &Path, retired: &Path) -> Result<bool> {
         let existed = fs::symlink_metadata(target).is_ok();
         if existed {
-            fs::rename(target, retired).with_context(|| {
+            rename_retry(target, retired).with_context(|| {
                 format!(
                     "rename {} aside to {}; nothing was replaced",
                     target.display(),
@@ -433,8 +550,8 @@ impl Release {
                 )
             })?;
         }
-        if let Err(error) = fs::rename(staged, target) {
-            let restored = existed && fs::rename(retired, target).is_ok();
+        if let Err(error) = rename_retry(staged, target) {
+            let restored = existed && rename_retry(retired, target).is_ok();
             return Err(error).with_context(|| {
                 format!(
                     "move the verified copy {} into place at {}; {}",
@@ -450,6 +567,23 @@ impl Release {
         }
         Ok(existed)
     }
+}
+
+fn rename_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    for attempt in 0..10 {
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(error)
+                if cfg!(windows)
+                    && error.kind() == std::io::ErrorKind::PermissionDenied
+                    && attempt < 9 =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    unreachable!()
 }
 
 /// Collect every entry below `dir`: regular files by relative path, anything
@@ -537,15 +671,25 @@ fn kept_note(work: &Path, kept: usize) -> String {
 }
 
 fn targets(args: &InstallArgs) -> Result<Vec<Target>> {
-    let (skills_dirs, bin_dir) = if args.skills_dirs.is_empty() && args.bin_dir.is_none() {
-        let home = home()?;
-        (
-            vec![home.join(".claude/skills"), home.join(".agents/skills")],
-            Some(home.join(".local/bin")),
-        )
-    } else {
-        (args.skills_dirs.clone(), args.bin_dir.clone())
-    };
+    let (skills_dirs, bin_dir, plugin_dir) =
+        if args.skills_dirs.is_empty() && args.bin_dir.is_none() && args.plugin_dir.is_none() {
+            let home = home()?;
+            (
+                vec![
+                    home.join(".claude/skills"),
+                    home.join(".agents/skills"),
+                    home.join(".gemini/skills"),
+                ],
+                Some(home.join(".local/bin")),
+                Some(home.join(".gemini/config/plugins/papertiger")),
+            )
+        } else {
+            (
+                args.skills_dirs.clone(),
+                args.bin_dir.clone(),
+                args.plugin_dir.clone(),
+            )
+        };
     let mut targets: Vec<Target> = skills_dirs
         .into_iter()
         .map(|dir| Target {
@@ -555,6 +699,10 @@ fn targets(args: &InstallArgs) -> Result<Vec<Target>> {
         .collect();
     targets.extend(bin_dir.map(|dir| Target {
         kind: Kind::Bin,
+        path: absolute(&dir),
+    }));
+    targets.extend(plugin_dir.map(|dir| Target {
+        kind: Kind::Plugin,
         path: absolute(&dir),
     }));
     for (index, target) in targets.iter().enumerate() {
@@ -583,9 +731,17 @@ fn home() -> Result<PathBuf> {
 
 /// The version a target's executable reports, or `unknown`.
 fn installed_version(target: &Target) -> String {
+    if matches!(target.kind, Kind::Plugin) {
+        return fs::read_to_string(target.path.join("plugin.json"))
+            .ok()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+            .and_then(|value| value["version"].as_str().map(str::to_owned))
+            .unwrap_or_else(|| "unknown".to_owned());
+    }
     let exe = match target.kind {
         Kind::Skill => target.path.join("bin").join(executable("papertiger")),
         Kind::Bin => target.path.join(executable("papertiger")),
+        Kind::Plugin => unreachable!(),
     };
     std::process::Command::new(&exe)
         .arg("--version")
@@ -622,6 +778,7 @@ fn label(target: &Target) -> String {
     let kind = match target.kind {
         Kind::Skill => "skill",
         Kind::Bin => "PATH executables",
+        Kind::Plugin => "plugin",
     };
     format!("{kind} {}:", shown(&target.path))
 }

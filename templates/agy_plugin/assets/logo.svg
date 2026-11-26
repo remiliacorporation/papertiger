@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" fill="none">
+  <title>Papertiger</title>
+  <!-- Crisp origami tiger head with ~12% margin for light and dark UI themes -->
+  <polygon points="22,22 46,34 32,56" fill="#E87A24" stroke="#241914" stroke-width="4" stroke-linejoin="round"/>
+  <polygon points="106,22 82,34 96,56" fill="#E87A24" stroke="#241914" stroke-width="4" stroke-linejoin="round"/>
+  <polygon points="46,34 82,34 96,56 84,96 64,110 44,96 32,56" fill="#F59B38" stroke="#241914" stroke-width="4" stroke-linejoin="round"/>
+  <polygon points="46,34 64,52 82,34" fill="#C85B14" stroke="#241914" stroke-width="3.5" stroke-linejoin="round"/>
+  <polygon points="32,56 48,70 44,96" fill="#FFF1DC" stroke="#241914" stroke-width="3.5" stroke-linejoin="round"/>
+  <polygon points="96,56 80,70 84,96" fill="#FFF1DC" stroke="#241914" stroke-width="3.5" stroke-linejoin="round"/>
+  <polygon points="64,74 52,92 64,110 76,92" fill="#FFF1DC" stroke="#241914" stroke-width="3.5" stroke-linejoin="round"/>
+  <polygon points="64,74 56,82 72,82" fill="#241914"/>
+  <polygon points="44,58 54,60 48,66" fill="#241914"/>
+  <polygon points="84,58 74,60 80,66" fill="#241914"/>
+</svg>

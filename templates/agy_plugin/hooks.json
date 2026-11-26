@@ -1,0 +1,11 @@
+{
+  "papertiger-session-context": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "node ./hook.mjs",
+        "timeout": 10
+      }
+    ]
+  }
+}

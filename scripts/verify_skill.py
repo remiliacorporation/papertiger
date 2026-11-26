@@ -34,7 +34,7 @@ assert 'bin/papertiger' in body and 'references/agent_integration.md' in body
 assert 'tools/papertiger' not in body and 'setup-project' not in body
 
 # Run as the operator outside any agent harness, whatever launched the check.
-HARNESS_PREFIXES = ('PAPERTIGER_', 'CLAUDE', 'CODEX_', 'PI_', 'OPENCODE_', 'CURSOR_')
+HARNESS_PREFIXES = ('PAPERTIGER_', 'CLAUDE', 'CODEX_', 'PI_', 'OPENCODE_', 'CURSOR_', 'ANTIGRAVITY_', 'GEMINI_')
 env = {k: v for k, v in os.environ.items() if not k.upper().startswith(HARNESS_PREFIXES)}
 env['PAPERTIGER_MODEL'] = 'human'
 env['PAPERTIGER_SESSION'] = 'skill-smoke'

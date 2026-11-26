@@ -88,6 +88,30 @@ pub const HARNESSES: &[Harness] = &[
         effort_variable: None,
         host_executables: &["cursor"],
     },
+    Harness {
+        name: "Antigravity",
+        prefix: "agy",
+        session_variable: "ANTIGRAVITY_CONVERSATION_ID",
+        pid_variable: None,
+        effort_variable: None,
+        host_executables: &[
+            "agy",
+            "antigravity",
+            "language_server",
+            "language_server_windows_x64",
+            "language_server_linux_x64",
+            "language_server_macos_arm",
+            "language_server_macos_x64",
+        ],
+    },
+    Harness {
+        name: "Gemini CLI",
+        prefix: "gemini",
+        session_variable: "GEMINI_SESSION_ID",
+        pid_variable: None,
+        effort_variable: None,
+        host_executables: &["gemini"],
+    },
 ];
 
 /// How the model of an event was reported.
@@ -687,5 +711,71 @@ mod tests {
         // A harness's helper processes place it too.
         assert!(HARNESSES[1].hosts("codex-command-runner"));
         assert!(!HARNESSES[1].hosts("codexify"));
+    }
+
+    #[test]
+    fn antigravity_and_gemini_cli_are_recognized_and_nested_ancestry_resolves() {
+        let agy = resolve(
+            AuthorshipFlags {
+                model: Some("gemini-4-neon-high"),
+                ..Default::default()
+            },
+            &[("ANTIGRAVITY_CONVERSATION_ID", "e52844af-004e-4047")],
+        )
+        .unwrap();
+        assert_eq!(agy.harness.as_deref(), Some("Antigravity"));
+        assert_eq!(agy.actor, "agy-e52844af");
+        assert_eq!(agy.session.as_deref(), Some("e52844af-004e-4047"));
+
+        let human_err = resolve(
+            AuthorshipFlags::default(),
+            &[
+                ("PAPERTIGER_MODEL", "human"),
+                ("ANTIGRAVITY_CONVERSATION_ID", "e52844af-004e-4047"),
+            ],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            human_err.contains("runs inside Antigravity (ANTIGRAVITY_CONVERSATION_ID is set)"),
+            "{human_err}"
+        );
+
+        let gemini = resolve(
+            AuthorshipFlags {
+                model: Some("gemini-4-neon-high"),
+                ..Default::default()
+            },
+            &[("GEMINI_SESSION_ID", "gem12345-6789")],
+        )
+        .unwrap();
+        assert_eq!(gemini.harness.as_deref(), Some("Gemini CLI"));
+        assert_eq!(gemini.actor, "gemini-gem12345");
+        assert_eq!(gemini.session.as_deref(), Some("gem12345-6789"));
+
+        // Codex launched from an Antigravity shell is attributed to Codex, not Antigravity.
+        let nested_env: HashMap<String, String> = [
+            ("PAPERTIGER_MODEL", "gpt-6"),
+            ("ANTIGRAVITY_CONVERSATION_ID", "e52844af-outer"),
+            ("CODEX_THREAD_ID", "01a2174a-inner"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+        let nested = resolve_authorship_within(
+            AuthorshipFlags::default(),
+            &|name| nested_env.get(name).cloned(),
+            &|| {
+                Some(vec![
+                    "powershell".into(),
+                    "codex".into(),
+                    "language_server".into(),
+                ])
+            },
+        )
+        .unwrap();
+        assert_eq!(nested.harness.as_deref(), Some("Codex"));
+        assert_eq!(nested.session.as_deref(), Some("01a2174a-inner"));
+        assert_eq!(nested.actor, "codex-01a2174a");
     }
 }
