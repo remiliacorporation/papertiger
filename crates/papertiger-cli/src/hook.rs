@@ -17,11 +17,16 @@ pub fn run_session_start(mut stdin: impl Read, target: &str) -> PtResult<String>
     let _ = stdin.read_to_string(&mut raw);
     let input: Value = serde_json::from_str(raw.trim()).unwrap_or_else(|_| json!({}));
 
-    // For Antigravity hooks, ignore non-SessionStart events cleanly
-    if let Some(ev) = input.get("hookEventName").and_then(Value::as_str)
+    // Ignore non-SessionStart events cleanly for both Antigravity (`hookEventName`)
+    // and Claude Code (`hook_event_name`).
+    let event_name = input
+        .get("hookEventName")
+        .or_else(|| input.get("hook_event_name"))
+        .and_then(Value::as_str);
+    if let Some(ev) = event_name
         && ev != "SessionStart"
     {
-        return Ok("{}".to_owned());
+        return Ok(empty_output(target));
     }
 
     let raw_cwd = input
@@ -47,17 +52,17 @@ pub fn run_session_start(mut stdin: impl Read, target: &str) -> PtResult<String>
         Some(s) => decode_workspace_path(s),
         None => match std::env::current_dir() {
             Ok(d) => d,
-            Err(_) => return Ok("{}".to_owned()),
+            Err(_) => return Ok(empty_output(target)),
         },
     };
 
     if !cwd.exists() {
-        return Ok("{}".to_owned());
+        return Ok(empty_output(target));
     }
 
     let auth = resolve_authority(&cwd, None, None);
     if !auth.exists {
-        return Ok("{}".to_owned());
+        return Ok(empty_output(target));
     }
 
     let ctx = AppContext {
@@ -74,7 +79,7 @@ pub fn run_session_start(mut stdin: impl Read, target: &str) -> PtResult<String>
             limit: 4,
         },
     ) else {
-        return Ok("{}".to_owned());
+        return Ok(empty_output(target));
     };
 
     let mut body = String::new();
@@ -195,6 +200,14 @@ fn truncate(s: &str, max: usize) -> String {
     }
 }
 
+fn empty_output(target: &str) -> String {
+    if target == "plain" {
+        String::new()
+    } else {
+        "{}".to_owned()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -208,5 +221,43 @@ mod tests {
         } else {
             assert_eq!(s, "/C:/Users/My Name/papertiger v2");
         }
+    }
+
+    #[test]
+    fn ignores_non_session_start_for_antigravity_and_claude() {
+        let agy = run_session_start(
+            br#"{"hookEventName":"PreToolUse","cwd":"."}"#.as_slice(),
+            "antigravity",
+        )
+        .unwrap();
+        assert_eq!(agy, "{}");
+
+        let claude = run_session_start(
+            br#"{"hook_event_name":"PreToolUse","cwd":"."}"#.as_slice(),
+            "claude",
+        )
+        .unwrap();
+        assert_eq!(claude, "{}");
+
+        let plain = run_session_start(
+            br#"{"hook_event_name":"PreToolUse","cwd":"."}"#.as_slice(),
+            "plain",
+        )
+        .unwrap();
+        assert_eq!(plain, "");
+    }
+
+    #[test]
+    fn returns_empty_outside_papertiger_authority() {
+        let tmp = std::env::temp_dir().join(format!("pt-hook-noauth-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let payload = json!({"hook_event_name": "SessionStart", "cwd": tmp}).to_string();
+
+        assert_eq!(
+            run_session_start(payload.as_bytes(), "claude").unwrap(),
+            "{}"
+        );
+        assert_eq!(run_session_start(payload.as_bytes(), "plain").unwrap(), "");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
