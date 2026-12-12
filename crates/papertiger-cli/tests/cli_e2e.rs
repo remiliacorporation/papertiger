@@ -280,3 +280,154 @@ fn install_and_check_clean_legacy_plugin_duplicates() {
 
     let _ = std::fs::remove_dir_all(&home);
 }
+
+#[test]
+fn dracomink_and_multitiger_cli_json_contracts_work_drop_in() {
+    let dir = temp_dir("downstream_contracts");
+    assert!(run_pt(&dir, &["init"]).status.success());
+    assert!(
+        run_pt(&dir, &["plan", "add", "eng", "Engineering"])
+            .status
+            .success()
+    );
+
+    // 1. Multitiger `add ... --intent-file - --json`
+    let mut add_child = Command::new(pt_bin())
+        .current_dir(&dir)
+        .args([
+            "add",
+            "Parent feature",
+            "--kind",
+            "feature",
+            "--plan",
+            "eng",
+            "--intent-file",
+            "-",
+            "--json",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    add_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"Intent loaded from stdin")
+        .unwrap();
+    let add_out = add_child.wait_with_output().unwrap();
+    assert!(add_out.status.success());
+    let add_json: Value = serde_json::from_slice(&add_out.stdout).unwrap();
+    assert_eq!(add_json["events"][0]["task"]["seq"], 1);
+    assert_eq!(add_json["events"][0]["task"]["handle"], "F-1");
+
+    // 2. Dracomink `decompose F-1 --outline-file - --json` with papertiger.task_outline.v2
+    let outline = json!({
+        "schema": "papertiger.task_outline.v2",
+        "why": "Split into child",
+        "children": [
+            { "key": "c1", "title": "Child step", "intent": "Do work", "kind": "change" }
+        ]
+    })
+    .to_string();
+    let mut dec_child = Command::new(pt_bin())
+        .current_dir(&dir)
+        .args(["decompose", "F-1", "--outline-file", "-", "--json"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    dec_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(outline.as_bytes())
+        .unwrap();
+    let dec_out = dec_child.wait_with_output().unwrap();
+    assert!(
+        dec_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dec_out.stderr)
+    );
+    let dec_json: Value = serde_json::from_slice(&dec_out.stdout).unwrap();
+    assert_eq!(dec_json["created"][0]["handle"], "C-2");
+
+    // 3. Multitiger `note 2 --text-file -` + `reference add 2 <loc> --kind input`
+    let mut note_child = Command::new(pt_bin())
+        .current_dir(&dir)
+        .args(["note", "2", "--text-file", "-", "--model", "astra-6.3"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    note_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"Handoff: stdin note verified")
+        .unwrap();
+    assert!(note_child.wait_with_output().unwrap().status.success());
+
+    assert!(
+        run_pt(
+            &dir,
+            &[
+                "reference",
+                "add",
+                "2",
+                "https://example.com/issue/1",
+                "--kind",
+                "input"
+            ]
+        )
+        .status
+        .success()
+    );
+
+    // 4. Dracomink `show F-1 --json` emits top-level `papertiger.task_context.v9`
+    let show = run_pt(&dir, &["show", "F-1", "--json"]);
+    assert!(show.status.success());
+    let show_json: Value = serde_json::from_slice(&show.stdout).unwrap();
+    assert_eq!(show_json["schema"], "papertiger.task_context.v9");
+    assert_eq!(show_json["task"]["handle"], "F-1");
+    assert_eq!(show_json["children"][0]["handle"], "C-2");
+    assert!(show_json["dependencies"].is_array());
+    assert!(show_json["gates"].is_array());
+
+    // 5. Multitiger `list --plan eng --after-cursor 0 --json` emits `papertiger.task_list.v2`
+    let list = run_pt(
+        &dir,
+        &["list", "--plan", "eng", "--after-cursor", "0", "--json"],
+    );
+    assert!(list.status.success());
+    let list_json: Value = serde_json::from_slice(&list.stdout).unwrap();
+    assert_eq!(list_json["schema"], "papertiger.task_list.v2");
+    assert_eq!(list_json["plan"]["title"], "Engineering");
+    assert_eq!(list_json["tasks"].as_array().unwrap().len(), 2);
+
+    // 6. Dracomink `commit list C-2` and parent container auto-close once child finishes
+    assert!(run_pt(&dir, &["start", "C-2"]).status.success());
+    let oid = "a".repeat(40);
+    assert!(
+        run_pt(&dir, &["commit", "add", "C-2", &oid])
+            .status
+            .success()
+    );
+    let clist = run_pt(&dir, &["commit", "list", "C-2"]);
+    assert!(clist.status.success());
+    assert!(String::from_utf8_lossy(&clist.stdout).contains(&oid));
+
+    assert!(
+        run_pt(&dir, &["done", "C-2", "--result", "Child landed"])
+            .status
+            .success()
+    );
+    let p_done = run_pt(&dir, &["done", "F-1", "--result", "All children completed"]);
+    assert!(
+        p_done.status.success(),
+        "{}",
+        String::from_utf8_lossy(&p_done.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

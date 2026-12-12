@@ -515,6 +515,7 @@ pub struct Task {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompactTask {
+    pub seq: i64,
     pub handle: String,
     pub plan: String,
     pub title: String,
@@ -584,6 +585,8 @@ pub struct EventRecord {
     pub event_id: i64,
     pub at: String,
     pub actor: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     pub entity: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub entity_plan: Option<String>,
@@ -667,14 +670,32 @@ pub struct OrientSnapshot {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskRef {
+    pub seq: i64,
+    pub handle: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<TaskStatus>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskDetail {
     pub task: Task,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_ref: Option<TaskRef>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replacement_ref: Option<TaskRef>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub tags: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub ancestry: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub ancestry_refs: Vec<TaskRef>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub deps: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub dep_refs: Vec<TaskRef>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub dependents: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
@@ -685,6 +706,8 @@ pub struct TaskDetail {
     pub commits: Vec<CommitAssociation>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub references: Vec<ExternalReference>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pickup_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub latest_note: Option<EventRecord>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]

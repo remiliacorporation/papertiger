@@ -9,8 +9,8 @@ use papertiger_core::{
     CommitAssociation, CompactTask, EventRecord, EvidenceApplicability, EvidenceAuthority,
     EvidenceIntegrity, EvidenceJudgment, EvidenceOutcome, ExternalReference, Gate, GateKind,
     GateStatus, InboxItem, InboxSnapshot, OrientSnapshot, Plan, PlanStatus, PlanSummary, Priority,
-    PtError, PtResult, ReferenceKind, SubtreeBrief, Task, TaskDetail, TaskKind, TaskStatus,
-    chain_commitment, hash_file_sha256,
+    PtError, PtResult, ReferenceKind, SubtreeBrief, Task, TaskDetail, TaskKind, TaskRef,
+    TaskStatus, chain_commitment, hash_file_sha256,
 };
 use rusqlite::{Connection, OptionalExtension, backup::Backup, params};
 use serde::{Deserialize, Serialize};
@@ -69,6 +69,10 @@ impl ListStatusFilter {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListPage {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan_slug: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan_title: Option<String>,
     pub total: usize,
     pub limit: usize,
     pub offset: usize,
@@ -683,6 +687,8 @@ impl Store {
 
         // Ancestry upward from parent
         let mut ancestry = Vec::new();
+        let mut ancestry_refs = Vec::new();
+        let mut parent_ref = None;
         {
             let mut cur_parent: Option<i64> = self
                 .conn
@@ -696,43 +702,102 @@ impl Store {
                 if guard > 64 {
                     break;
                 }
-                let row: Option<(String, i64, String, Option<i64>)> = self
+                let row: Option<(String, i64, String, String, Option<i64>)> = self
                     .conn
                     .prepare_cached(
-                        "SELECT kind, seq, title, parent_id FROM tasks WHERE task_id=?1",
+                        "SELECT kind, seq, title, status, parent_id FROM tasks WHERE task_id=?1",
                     )
                     .map_err(map_sql_err)?
-                    .query_row([pid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                    .query_row([pid], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                    })
                     .optional()
                     .map_err(map_sql_err)?;
-                let Some((k, s, title, next_p)) = row else {
+                let Some((k, s, title, st, next_p)) = row else {
                     break;
                 };
                 let handle = TaskKind::parse_any(&k)?.format_handle(s);
+                let tref = TaskRef {
+                    seq: s,
+                    handle: handle.clone(),
+                    title: Some(title.clone()),
+                    status: TaskStatus::parse(&st).ok(),
+                };
+                if parent_ref.is_none() {
+                    parent_ref = Some(tref.clone());
+                }
                 ancestry.push(format!("{handle} {title}"));
+                ancestry_refs.push(tref);
                 cur_parent = next_p;
             }
             ancestry.reverse();
+            ancestry_refs.reverse();
         }
 
-        let deps = {
+        let replacement_ref: Option<TaskRef> = self
+            .conn
+            .prepare_cached(
+                "SELECT rt.kind, rt.seq, rt.title, rt.status
+                 FROM tasks t JOIN tasks rt ON rt.task_id = t.replacement_task_id
+                 WHERE t.task_id=?1",
+            )
+            .map_err(map_sql_err)?
+            .query_row([task_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })
+            .optional()
+            .map_err(map_sql_err)?
+            .map(|(k, s, title, st)| -> PtResult<TaskRef> {
+                Ok(TaskRef {
+                    seq: s,
+                    handle: TaskKind::parse_any(&k)?.format_handle(s),
+                    title: Some(title),
+                    status: TaskStatus::parse(&st).ok(),
+                })
+            })
+            .transpose()?;
+
+        let pickup_at: Option<String> = self
+            .conn
+            .prepare_cached("SELECT pickup_at FROM tasks WHERE task_id=?1")
+            .map_err(map_sql_err)?
+            .query_row([task_id], |r| r.get(0))
+            .optional()
+            .map_err(map_sql_err)?
+            .flatten();
+
+        let (deps, dep_refs) = {
             let mut stmt = self
                 .conn
                 .prepare_cached(
-                    "SELECT dt.kind, dt.seq, dt.status FROM deps d
+                    "SELECT dt.kind, dt.seq, dt.title, dt.status FROM deps d
                      JOIN tasks dt ON dt.task_id = d.depends_on
                      WHERE d.task_id = ?1 ORDER BY dt.seq ASC",
                 )
                 .map_err(map_sql_err)?;
             let mut rows = stmt.query([task_id]).map_err(map_sql_err)?;
             let mut out = Vec::new();
+            let mut refs = Vec::new();
             while let Some(r) = rows.next().map_err(map_sql_err)? {
                 let k = TaskKind::parse_any(&r.get::<_, String>(0).map_err(map_sql_err)?)?;
                 let s: i64 = r.get(1).map_err(map_sql_err)?;
-                let st: String = r.get(2).map_err(map_sql_err)?;
-                out.push(format!("{} ({st})", k.format_handle(s)));
+                let title: String = r.get(2).map_err(map_sql_err)?;
+                let st_s: String = r.get(3).map_err(map_sql_err)?;
+                let h = k.format_handle(s);
+                out.push(format!("{h} ({st_s})"));
+                refs.push(TaskRef {
+                    seq: s,
+                    handle: h,
+                    title: Some(title),
+                    status: TaskStatus::parse(&st_s).ok(),
+                });
             }
-            out
+            (out, refs)
         };
 
         let dependents = {
@@ -905,14 +970,19 @@ impl Store {
 
         Ok(TaskDetail {
             task,
+            parent_ref,
+            replacement_ref,
             tags,
             ancestry,
+            ancestry_refs,
             deps,
+            dep_refs,
             dependents,
             children,
             gates,
             commits,
             references,
+            pickup_at,
             latest_note,
             recent_events,
             work_url,
@@ -926,6 +996,7 @@ impl Store {
         let cap = limit.clamp(1, 30) as i64;
 
         let root_compact = CompactTask {
+            seq: task.seq,
             handle: task.handle.clone(),
             plan: task.plan.clone(),
             title: task.title.clone(),
@@ -1216,7 +1287,20 @@ impl Store {
             None
         };
 
+        let plan_title: Option<String> = match plan_id {
+            Some(pid) => self
+                .conn
+                .prepare_cached("SELECT title FROM plans WHERE plan_id=?1")
+                .map_err(map_sql_err)?
+                .query_row([pid], |r| r.get(0))
+                .optional()
+                .map_err(map_sql_err)?,
+            None => None,
+        };
+
         Ok(ListPage {
+            plan_slug: filter.plan.clone(),
+            plan_title,
             total: total_u,
             limit,
             offset,
@@ -2393,6 +2477,7 @@ fn collect_compact_tasks(
         };
 
         out.push(CompactTask {
+            seq,
             handle: kind.format_handle(seq),
             plan,
             title,
@@ -2432,6 +2517,7 @@ fn collect_tree_rows(
             task_id,
             parent_id,
             CompactTask {
+                seq,
                 handle: kind.format_handle(seq),
                 plan,
                 title,
@@ -2457,10 +2543,14 @@ fn row_to_event(r: &rusqlite::Row<'_>) -> rusqlite::Result<EventRecord> {
     let payload = payload_s
         .as_deref()
         .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok());
+    let model = payload
+        .as_ref()
+        .and_then(|p| p.get("model").and_then(|v| v.as_str()).map(str::to_owned));
     Ok(EventRecord {
         event_id: r.get(0)?,
         at: r.get(1)?,
         actor: r.get(2)?,
+        model,
         entity: r.get(3)?,
         entity_plan: r.get(4)?,
         entity_seq: r.get(5)?,

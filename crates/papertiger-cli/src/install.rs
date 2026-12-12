@@ -11,6 +11,7 @@ use papertiger_core::{OutputFormat, PtError, PtResult, hash_file_sha256, sha256_
 use serde::Serialize;
 
 const SKILL_MD: &str = include_str!("../../../templates/skills/papertiger/SKILL.md");
+const AGENT_INTEGRATION_MD: &str = include_str!("../../../templates/agent_integration.md");
 const PLUGIN_AGENTS_MD: &str = include_str!("../../../templates/agy_plugin/rules/AGENTS.md");
 const PLUGIN_JSON: &str = include_str!("../../../templates/agy_plugin/plugin.json");
 const PLUGIN_LOGO_SVG: &str = include_str!("../../../templates/agy_plugin/assets/logo.svg");
@@ -91,6 +92,16 @@ pub fn run_install(
             status: st_md,
         });
 
+        let ref_file = skill_dir.join("references").join("agent_integration.md");
+        let st_ref = sync_text(AGENT_INTEGRATION_MD, &ref_file, check_only)?;
+        if st_ref != "current" && st_ref != "installed" {
+            all_current = false;
+        }
+        statuses.push(InstallTargetStatus {
+            target: ref_file.display().to_string(),
+            status: st_ref,
+        });
+
         let skill_bin = skill_dir.join("bin").join(exe_name);
         let st_bin = sync_binary(&exe_path, &exe_sha, &skill_bin, check_only)?;
         if st_bin != "current" && st_bin != "installed" {
@@ -100,6 +111,33 @@ pub fn run_install(
             target: skill_bin.display().to_string(),
             status: st_bin,
         });
+
+        // Remove stale v1 files (MISE.md, old README/CHANGELOG/manifest, legacy papertiger-mise binary)
+        for stale in [
+            "MISE.md",
+            "README.md",
+            "CHANGELOG.md",
+            "papertiger-release.json",
+            "bin/papertiger-mise",
+            "bin/papertiger-mise.exe",
+        ] {
+            let p = skill_dir.join(stale);
+            if p.is_file() {
+                if check_only {
+                    all_current = false;
+                    statuses.push(InstallTargetStatus {
+                        target: p.display().to_string(),
+                        status: "stale_legacy_file".into(),
+                    });
+                } else {
+                    let _ = std::fs::remove_file(&p);
+                    statuses.push(InstallTargetStatus {
+                        target: p.display().to_string(),
+                        status: "removed_legacy".into(),
+                    });
+                }
+            }
+        }
     }
 
     // 3. Antigravity plugin (~/.gemini/config/plugins/papertiger) — NO duplicate SKILL.md, NO Node hook.mjs!
@@ -157,6 +195,22 @@ pub fn run_install(
                 statuses.push(InstallTargetStatus {
                     target: legacy_dup_skills.display().to_string(),
                     status: "removed_duplicate".into(),
+                });
+            }
+        }
+        let legacy_staging = plugin_parent.join(".papertiger-install");
+        if legacy_staging.is_dir() {
+            if check_only {
+                all_current = false;
+                statuses.push(InstallTargetStatus {
+                    target: legacy_staging.display().to_string(),
+                    status: "stale_staging_dir".into(),
+                });
+            } else {
+                let _ = std::fs::remove_dir_all(&legacy_staging);
+                statuses.push(InstallTargetStatus {
+                    target: legacy_staging.display().to_string(),
+                    status: "removed_legacy".into(),
                 });
             }
         }

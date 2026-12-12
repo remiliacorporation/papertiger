@@ -3,9 +3,10 @@
 use std::path::{Path, PathBuf};
 
 use papertiger_core::{
-    EvidenceAuthority, EvidenceJudgment, EvidenceOutcome, GateKind, InboxSnapshot, OrientSnapshot,
-    Plan, PlanStatus, Priority, PtError, PtResult, ReferenceKind, SearchResult, SessionInfo,
-    SubtreeBrief, TaskDetail, TaskKind, WorkConflict, render_public_brief,
+    CommitAssociation, EvidenceAuthority, EvidenceJudgment, EvidenceOutcome, GateKind,
+    InboxSnapshot, OrientSnapshot, Plan, PlanStatus, Priority, PtError, PtResult, ReferenceKind,
+    SearchResult, SessionInfo, SubtreeBrief, TaskDetail, TaskKind, WorkConflict,
+    render_public_brief,
 };
 use papertiger_git::{
     AuthorityResolution, RouteInfo, commit_exists, current_head, detect_github_repo,
@@ -93,6 +94,7 @@ pub enum Command {
         why: Option<String>,
     },
     TaskAdd(NewTask),
+    TaskAddAndStart(NewTask),
     TaskDecompose {
         plan: Option<String>,
         parent_seq: Option<i64>,
@@ -196,6 +198,9 @@ pub enum Command {
         seq: i64,
         name: String,
         why: Option<String>,
+    },
+    CommitList {
+        seq: i64,
     },
     CommitAdd {
         seq: i64,
@@ -302,6 +307,7 @@ pub enum Outcome {
     Log(LogPage),
     Stats(StatsReport),
     Plans(Vec<Plan>),
+    Commits(Vec<CommitAssociation>),
     Mutation(MutationReceipt),
     BatchMutations(Vec<MutationReceipt>),
     Decompose(DecomposeReceipt),
@@ -481,6 +487,10 @@ pub fn execute(ctx: &AppContext, cmd: Command) -> PtResult<Outcome> {
             let store = Store::open_read_only(&res.db_path)?;
             Ok(Outcome::Stats(store.stats(by_model)?))
         }
+        Command::CommitList { seq } => {
+            let store = Store::open_read_only(&res.db_path)?;
+            Ok(Outcome::Commits(store.show(seq, 1)?.commits))
+        }
         Command::PlanList => {
             let store = Store::open_read_only(&res.db_path)?;
             Ok(Outcome::Plans(store.list_plans()?))
@@ -572,6 +582,16 @@ pub fn execute(ctx: &AppContext, cmd: Command) -> PtResult<Outcome> {
         Command::TaskAdd(input) => {
             let mut store = Store::open_read_write(&res.db_path)?;
             Ok(Outcome::Mutation(store.task_add(&ctx.session, &input)?))
+        }
+        Command::TaskAddAndStart(input) => {
+            let mut store = Store::open_read_write(&res.db_path)?;
+            let added = store.task_add(&ctx.session, &input)?;
+            if let Some(seq) = added.seq {
+                let started = store.task_start(&ctx.session, seq, None, false)?;
+                Ok(Outcome::Mutation(started))
+            } else {
+                Ok(Outcome::Mutation(added))
+            }
         }
         Command::TaskDecompose {
             plan,

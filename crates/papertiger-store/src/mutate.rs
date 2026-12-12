@@ -1235,8 +1235,18 @@ impl Store {
         let cur = load_task_core(&tx, input.seq)?;
         check_expected_revision(&tx, cur.task_id, input.expected_revision)?;
 
+        let (total_children, open_children, open_deps, open_gates): (i64, i64, i64, i64) = tx
+            .prepare_cached(
+                "SELECT total_children, open_children, open_deps, open_gates FROM task_summary WHERE task_id=?1",
+            )
+            .map_err(map_sql_err)?
+            .query_row([cur.task_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
+            .map_err(map_sql_err)?;
+
         match cur.status {
-            TaskStatus::Proposed => {
+            TaskStatus::Proposed if total_children == 0 => {
                 return Err(PtError::invalid_state(format!(
                     "cannot finish unstarted proposed task {}",
                     cur.handle()
@@ -1246,6 +1256,7 @@ impl Store {
                     cur.handle()
                 )));
             }
+            TaskStatus::Proposed | TaskStatus::InProgress => {}
             TaskStatus::Done | TaskStatus::Retired | TaskStatus::Rejected => {
                 return Err(PtError::invalid_state(format!(
                     "{} is already {}",
@@ -1253,7 +1264,6 @@ impl Store {
                     cur.status.as_str()
                 )));
             }
-            TaskStatus::InProgress => {}
         }
 
         // Check unresolved proof-invalidating remote conflicts first so disputed contracts surface clearly
@@ -1275,14 +1285,6 @@ impl Store {
         }
 
         // Check open children, unsettled deps, and open gates
-        let (open_children, open_deps, open_gates): (i64, i64, i64) = tx
-            .prepare_cached(
-                "SELECT open_children, open_deps, open_gates FROM task_summary WHERE task_id=?1",
-            )
-            .map_err(map_sql_err)?
-            .query_row([cur.task_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-            .map_err(map_sql_err)?;
-
         if open_children > 0 {
             return Err(PtError::open_obligation(format!(
                 "cannot finish {}: {open_children} open child task(s) remain",
@@ -1349,7 +1351,7 @@ impl Store {
         .map_err(map_sql_err)?;
 
         let payload = serde_json::json!({
-            "from": "in_progress",
+            "from": cur.status.as_str(),
             "to": "done",
             "result": clean_result,
         });
@@ -1798,6 +1800,10 @@ impl Store {
         upsert_session(&tx, session, &now)?;
 
         let cur = load_task_core(&tx, seq)?;
+        let payload = session
+            .model
+            .as_ref()
+            .map(|m| serde_json::json!({ "model": m }));
         let event_id = append_event(
             &tx,
             &now,
@@ -1809,7 +1815,7 @@ impl Store {
             None,
             "note",
             Some(clean),
-            None,
+            payload.as_ref(),
         )?;
         tx.execute(
             "UPDATE task_summary SET last_event_id=?1, last_note_id=?1 WHERE task_id=?2",

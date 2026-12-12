@@ -517,7 +517,9 @@ fn parse_list(cur: &mut Cursor<'_>) -> PtResult<CliAction> {
             "--parent" => filter.parent_seq = Some(parse_task_selector(take_val(f, val, cur)?)?),
             "--ready" => filter.ready_only = true,
             "--limit" | "-n" => filter.limit = parse_usize(f, take_val(f, val, cur)?)?,
-            "--offset" => filter.offset = parse_usize(f, take_val(f, val, cur)?)?,
+            "--offset" | "--after-cursor" => {
+                filter.offset = parse_usize(f, take_val(f, val, cur)?)?
+            }
             other => {
                 return Err(PtError::invalid(format!(
                     "unexpected argument '{other}' for list"
@@ -603,6 +605,16 @@ fn parse_stats(cur: &mut Cursor<'_>) -> PtResult<CliAction> {
     Ok(CliAction::Ops(Command::Stats { by_model }))
 }
 
+fn read_text_source(path_or_dash: &str) -> PtResult<String> {
+    if path_or_dash == "-" {
+        let mut buf = String::new();
+        std::io::stdin().read_to_string(&mut buf)?;
+        Ok(buf)
+    } else {
+        Ok(std::fs::read_to_string(path_or_dash)?)
+    }
+}
+
 fn parse_new(cur: &mut Cursor<'_>) -> PtResult<CliAction> {
     let mut plan = None;
     let mut parent_seq = None;
@@ -612,6 +624,7 @@ fn parse_new(cur: &mut Cursor<'_>) -> PtResult<CliAction> {
     let mut tags = Vec::new();
     let mut needs_seqs = Vec::new();
     let mut request_id = None;
+    let mut start_now = false;
     let mut title_parts = Vec::new();
 
     while let Some(tok) = cur.next() {
@@ -627,7 +640,14 @@ fn parse_new(cur: &mut Cursor<'_>) -> PtResult<CliAction> {
             "--parent" => parent_seq = Some(parse_task_selector(take_val(f, val, cur)?)?),
             "--kind" | "-k" => kind = TaskKind::parse_assignable(take_val(f, val, cur)?)?,
             "--priority" | "-p" => priority = Priority::parse(take_val(f, val, cur)?)?,
-            "--intent" | "--why" => intent = take_val(f, val, cur)?.to_owned(),
+            "--intent" | "--why" => {
+                let v = take_val(f, val, cur)?;
+                if intent.is_empty() {
+                    intent = v.to_owned();
+                }
+            }
+            "--intent-file" => intent = read_text_source(take_val(f, val, cur)?)?,
+            "--start" => start_now = true,
             "--tag" | "-t" => tags.push(take_val(f, val, cur)?.to_owned()),
             "--needs" | "--dep" => needs_seqs.push(parse_task_selector(take_val(f, val, cur)?)?),
             "--request-id" => request_id = Some(take_val(f, val, cur)?.to_owned()),
@@ -643,7 +663,7 @@ fn parse_new(cur: &mut Cursor<'_>) -> PtResult<CliAction> {
         return Err(PtError::invalid("new requires a task title")
             .with_hint("run `papertiger new \"<title>\" --kind feature`"));
     }
-    Ok(CliAction::Ops(Command::TaskAdd(NewTask {
+    let task = NewTask {
         plan,
         parent_seq,
         title,
@@ -653,19 +673,30 @@ fn parse_new(cur: &mut Cursor<'_>) -> PtResult<CliAction> {
         tags,
         needs_seqs,
         request_id,
-    })))
+    };
+    if start_now {
+        Ok(CliAction::Ops(Command::TaskAddAndStart(task)))
+    } else {
+        Ok(CliAction::Ops(Command::TaskAdd(task)))
+    }
 }
 
 fn parse_decompose(cur: &mut Cursor<'_>) -> PtResult<CliAction> {
     let mut plan = None;
     let mut parent_seq = None;
-    let mut file_path: Option<PathBuf> = None;
+    let mut file_spec: Option<String> = None;
     while let Some(tok) = cur.next() {
         let (f, val) = split_flag(tok);
         match f {
             "--plan" => plan = Some(take_val(f, val, cur)?.to_owned()),
             "--parent" => parent_seq = Some(parse_task_selector(take_val(f, val, cur)?)?),
-            "--file" => file_path = Some(PathBuf::from(take_val(f, val, cur)?)),
+            "--file" | "--outline-file" => file_spec = Some(take_val(f, val, cur)?.to_owned()),
+            other if other.starts_with('-') => {
+                return Err(PtError::invalid(format!(
+                    "unexpected argument '{other}' for decompose"
+                )));
+            }
+            id if parent_seq.is_none() => parent_seq = Some(parse_task_selector(id)?),
             other => {
                 return Err(PtError::invalid(format!(
                     "unexpected argument '{other}' for decompose"
@@ -673,22 +704,18 @@ fn parse_decompose(cur: &mut Cursor<'_>) -> PtResult<CliAction> {
             }
         }
     }
-    let raw = match file_path {
-        Some(p) => std::fs::read_to_string(p)?,
-        None => {
-            let mut buf = String::new();
-            std::io::stdin().read_to_string(&mut buf)?;
-            buf
-        }
+    let raw = match file_spec.as_deref() {
+        Some(spec) => read_text_source(spec)?,
+        None => read_text_source("-")?,
     };
     let val: serde_json::Value = serde_json::from_str(&raw)?;
     let nodes: Vec<DecomposeNode> = if val.is_array() {
         serde_json::from_value(val)?
-    } else if let Some(arr) = val.get("tasks") {
+    } else if let Some(arr) = val.get("tasks").or_else(|| val.get("children")) {
         serde_json::from_value(arr.clone())?
     } else {
         return Err(PtError::invalid(
-            "decompose expects a JSON array of nodes or {\"tasks\": [...]}",
+            "decompose expects a JSON array of nodes, {\"tasks\": [...]}, or {\"children\": [...]}",
         ));
     };
     Ok(CliAction::Ops(Command::TaskDecompose {
@@ -774,6 +801,8 @@ fn parse_start(cur: &mut Cursor<'_>) -> PtResult<CliAction> {
 /// Fail-closed note parser: eliminates the v1.0 silent global-note footgun.
 fn parse_note(cur: &mut Cursor<'_>) -> PtResult<CliAction> {
     let mut explicit_plan: Option<String> = None;
+    let mut explicit_task: Option<i64> = None;
+    let mut text_file: Option<String> = None;
     let mut positionals = Vec::new();
 
     while let Some(tok) = cur.next() {
@@ -786,6 +815,8 @@ fn parse_note(cur: &mut Cursor<'_>) -> PtResult<CliAction> {
         let (f, val) = split_flag(tok);
         match f {
             "--plan" => explicit_plan = Some(take_val(f, val, cur)?.to_owned()),
+            "--task" => explicit_task = Some(parse_task_selector(take_val(f, val, cur)?)?),
+            "--text-file" => text_file = Some(take_val(f, val, cur)?.to_owned()),
             other if other.starts_with('-') => {
                 return Err(PtError::invalid(format!("unknown flag '{other}' for note")));
             }
@@ -793,8 +824,13 @@ fn parse_note(cur: &mut Cursor<'_>) -> PtResult<CliAction> {
         }
     }
 
+    let file_text = match text_file.as_deref() {
+        Some(src) => Some(read_text_source(src)?),
+        None => None,
+    };
+
     if let Some(plan) = explicit_plan {
-        let text = positionals.join(" ");
+        let text = file_text.unwrap_or_else(|| positionals.join(" "));
         if text.trim().is_empty() {
             return Err(PtError::invalid("plan note requires non-empty text")
                 .with_hint(format!("run `papertiger note --plan {plan} \"...\"`")));
@@ -803,6 +839,24 @@ fn parse_note(cur: &mut Cursor<'_>) -> PtResult<CliAction> {
             plan: Some(plan),
             text,
         }));
+    }
+
+    if let Some(seq) = explicit_task {
+        let text = file_text.unwrap_or_else(|| positionals.join(" "));
+        if text.trim().is_empty() {
+            return Err(PtError::invalid(format!(
+                "missing note text for task #{seq}"
+            )));
+        }
+        return Ok(CliAction::Ops(Command::TaskNote { seq, text }));
+    }
+
+    if let Some(text) = file_text {
+        let id = positionals
+            .first()
+            .ok_or_else(|| PtError::invalid("note --text-file requires a task handle or --plan"))?;
+        let seq = parse_task_selector(id)?;
+        return Ok(CliAction::Ops(Command::TaskNote { seq, text }));
     }
 
     if positionals.is_empty() {
@@ -1261,11 +1315,14 @@ fn parse_why_rest(cur: &mut Cursor<'_>) -> PtResult<String> {
 fn parse_commit(cur: &mut Cursor<'_>) -> PtResult<CliAction> {
     let sub = cur
         .next()
-        .ok_or_else(|| PtError::invalid("commit requires `add` or `remove`"))?;
+        .ok_or_else(|| PtError::invalid("commit requires `list`, `add`, or `remove`"))?;
     let seq = parse_task_selector(
         cur.next()
-            .ok_or_else(|| PtError::invalid("commit requires <id> <rev|range>"))?,
+            .ok_or_else(|| PtError::invalid("commit requires a task handle"))?,
     )?;
+    if matches!(sub, "list" | "ls") {
+        return Ok(CliAction::Ops(Command::CommitList { seq }));
+    }
     let mut spec = None;
     let mut repo = None;
     let mut note = None;
@@ -1296,7 +1353,7 @@ fn parse_commit(cur: &mut Cursor<'_>) -> PtResult<CliAction> {
             repo,
         })),
         other => Err(PtError::invalid(format!(
-            "unknown commit subcommand '{other}'; use add or remove"
+            "unknown commit subcommand '{other}'; use list, add, or remove"
         ))),
     }
 }
@@ -1309,28 +1366,33 @@ fn parse_reference(cur: &mut Cursor<'_>) -> PtResult<CliAction> {
         cur.next()
             .ok_or_else(|| PtError::invalid("reference requires <id> <kind> <locator>"))?,
     )?;
-    let kind = ReferenceKind::parse(
-        cur.next()
-            .ok_or_else(|| PtError::invalid("reference requires <kind>"))?,
-    )?;
-    let locator = cur
-        .next()
-        .ok_or_else(|| PtError::invalid("reference requires <locator>"))?
-        .to_owned();
+    let mut kind: Option<ReferenceKind> = None;
     let mut sha256 = None;
     let mut note = None;
+    let mut positionals = Vec::new();
     while let Some(tok) = cur.next() {
         let (f, val) = split_flag(tok);
         match f {
+            "--kind" | "-k" => kind = Some(ReferenceKind::parse(take_val(f, val, cur)?)?),
             "--sha256" => sha256 = Some(take_val(f, val, cur)?.to_owned()),
             "--note" => note = Some(take_val(f, val, cur)?.to_owned()),
-            other => {
+            other if other.starts_with('-') => {
                 return Err(PtError::invalid(format!(
                     "unexpected argument '{other}' for reference"
                 )));
             }
+            arg => positionals.push(arg.to_owned()),
         }
     }
+    let (kind, locator) = match (kind, positionals.as_slice()) {
+        (Some(k), [loc]) => (k, loc.clone()),
+        (None, [k, loc]) => (ReferenceKind::parse(k)?, loc.clone()),
+        _ => {
+            return Err(PtError::invalid(
+                "reference requires <id> <kind> <locator> (or <id> <locator> --kind <kind>)",
+            ));
+        }
+    };
     match sub {
         "add" => Ok(CliAction::Ops(Command::ReferenceAdd {
             seq,

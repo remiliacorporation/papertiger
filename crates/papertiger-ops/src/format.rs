@@ -11,21 +11,115 @@ use crate::dispatch::Outcome;
 
 pub fn render_outcome(outcome: &Outcome, format: OutputFormat) -> String {
     match format {
-        OutputFormat::Json => {
-            if let Outcome::Schema(v) = outcome {
-                serde_json::to_string(v).unwrap_or_else(|_| "{}".into())
-            } else if let Outcome::Export {
-                written_to: None,
-                payload: Some(p),
-            } = outcome
-            {
-                serde_json::to_string(p).unwrap_or_else(|_| "{}".into())
-            } else {
-                serde_json::to_string(outcome).unwrap_or_else(|_| "{}".into())
-            }
-        }
+        OutputFormat::Json => render_json(outcome),
         OutputFormat::Agent => render_agent(outcome),
         OutputFormat::Human => render_human(outcome),
+    }
+}
+
+fn render_json(outcome: &Outcome) -> String {
+    match outcome {
+        Outcome::Schema(v) => serde_json::to_string(v).unwrap_or_else(|_| "{}".into()),
+        Outcome::Export {
+            written_to: None,
+            payload: Some(p),
+        } => serde_json::to_string(p).unwrap_or_else(|_| "{}".into()),
+        Outcome::Show(d) => {
+            let last_at = d
+                .recent_events
+                .first()
+                .map(|e| e.at.as_str())
+                .unwrap_or(d.task.updated_at.as_str());
+            let pickup = d.pickup_at.as_ref().map(|at| {
+                serde_json::json!({
+                    "at": at,
+                    "session": d.task.claim_session,
+                })
+            });
+            let v = serde_json::json!({
+                "schema": "papertiger.task_context.v9",
+                "task": d.task,
+                "parent": d.parent_ref,
+                "replacement": d.replacement_ref,
+                "ancestry": d.ancestry_refs,
+                "children": d.children,
+                "dependencies": d.dep_refs,
+                "dependents": d.dependents,
+                "gates": d.gates,
+                "tags": d.tags,
+                "commit_associations": d.commits,
+                "external_references": d.references,
+                "recent_events": d.recent_events,
+                "latest_note": d.latest_note,
+                "pickup": pickup,
+                "activity": { "last_event": { "at": last_at } },
+                "work_url": d.work_url,
+                "open_conflicts": d.open_conflicts,
+            });
+            serde_json::to_string(&v).unwrap_or_else(|_| "{}".into())
+        }
+        Outcome::List(p) => {
+            let tasks: Vec<serde_json::Value> = p
+                .items
+                .iter()
+                .map(|t| serde_json::json!({ "task": t }))
+                .collect();
+            let next_cursor = p.next_offset.map(|n| n.to_string());
+            let v = serde_json::json!({
+                "schema": "papertiger.task_list.v2",
+                "plan": {
+                    "slug": p.plan_slug.as_deref().unwrap_or(""),
+                    "title": p.plan_title.as_deref().unwrap_or(""),
+                },
+                "total": p.total,
+                "limit": p.limit,
+                "offset": p.offset,
+                "next_offset": p.next_offset,
+                "next_cursor": next_cursor,
+                "tasks": tasks,
+                "items": p.items,
+            });
+            serde_json::to_string(&v).unwrap_or_else(|_| "{}".into())
+        }
+        Outcome::Mutation(r) => {
+            let events = match (r.seq, r.handle.as_deref()) {
+                (Some(seq), Some(handle)) => vec![serde_json::json!({
+                    "event_id": r.event_id,
+                    "task": { "seq": seq, "handle": handle },
+                })],
+                _ => vec![serde_json::json!({ "event_id": r.event_id })],
+            };
+            let v = serde_json::json!({
+                "schema": "papertiger.mutation.v2",
+                "event_id": r.event_id,
+                "seq": r.seq,
+                "handle": r.handle,
+                "revision": r.revision,
+                "claim_epoch": r.claim_epoch,
+                "plan": r.plan,
+                "detail": r.detail,
+                "replayed": r.replayed,
+                "events": events,
+            });
+            serde_json::to_string(&v).unwrap_or_else(|_| "{}".into())
+        }
+        Outcome::Decompose(d) => {
+            let created: Vec<serde_json::Value> = d
+                .created
+                .iter()
+                .map(|(key, handle, seq)| {
+                    serde_json::json!({ "key": key, "handle": handle, "seq": seq })
+                })
+                .collect();
+            let v = serde_json::json!({
+                "schema": "papertiger.decompose.v2",
+                "plan": d.plan,
+                "event_id": d.event_id,
+                "created": created,
+            });
+            serde_json::to_string(&v).unwrap_or_else(|_| "{}".into())
+        }
+        other => serde_json::to_string(other).unwrap_or_else(|_| "{}".into()),
     }
 }
 
@@ -354,6 +448,12 @@ fn render_agent(outcome: &Outcome) -> String {
         Outcome::Plans(plans) => {
             for p in plans {
                 let _ = writeln!(out, "{} [{}] {}", p.slug, p.status.as_str(), p.title);
+            }
+        }
+        Outcome::Commits(commits) => {
+            for c in commits {
+                let note = c.note.as_deref().unwrap_or("");
+                let _ = writeln!(out, "{} {} {note}", c.repository, c.commit_oid);
             }
         }
         Outcome::Mutation(r) => {
