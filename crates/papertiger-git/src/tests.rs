@@ -82,7 +82,10 @@ fn authority_discovery_handles_explicit_root_worktree_and_routes() {
     let wt_res = resolve_authority(&wt_repo, None, None);
     assert_eq!(wt_res.source, AuthoritySource::LinkedWorktreeMainTree);
     assert!(wt_res.exists);
-    assert_eq!(wt_res.db_path, db_path);
+    assert_eq!(
+        std::fs::canonicalize(&wt_res.db_path).unwrap(),
+        std::fs::canonicalize(&db_path).unwrap()
+    );
 
     // Explicit --project-root pointing to nonexistent DB honestly reports exists=false!
     let missing_res = resolve_authority(&main_repo, None, Some(&companion));
@@ -93,7 +96,10 @@ fn authority_discovery_handles_explicit_root_worktree_and_routes() {
     git(&companion, &["init", "-b", "main"]);
     let routed = route_set(&companion, &main_repo).unwrap();
     assert_eq!(routed.effective.source, AuthoritySource::GitCommonRoute);
-    assert_eq!(routed.effective.db_path, db_path);
+    assert_eq!(
+        std::fs::canonicalize(&routed.effective.db_path).unwrap(),
+        std::fs::canonicalize(&db_path).unwrap()
+    );
 
     let cleared = route_clear(&companion).unwrap();
     assert_eq!(cleared.effective.source, AuthoritySource::NotFound);

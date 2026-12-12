@@ -46,6 +46,10 @@ pub struct RouteInfo {
     pub effective: AuthorityResolution,
 }
 
+fn default_db_path(root: &Path) -> PathBuf {
+    root.join("state").join("papertiger.sqlite")
+}
+
 /// Resolve the active Papertiger SQLite authority according to precedence:
 /// 1. Explicit `--db`
 /// 2. Explicit `--project-root`
@@ -74,7 +78,7 @@ pub fn resolve_authority(
 
     if let Some(root) = explicit_project_root {
         let project_root = absolutize(cwd, root);
-        let db_path = project_root.join(DEFAULT_DB_REL);
+        let db_path = default_db_path(&project_root);
         let exists = db_path.is_file();
         return AuthorityResolution {
             db_path,
@@ -104,7 +108,7 @@ pub fn resolve_authority(
         && !env_root.trim().is_empty()
     {
         let project_root = absolutize(cwd, Path::new(env_root.trim()));
-        let db_path = project_root.join(DEFAULT_DB_REL);
+        let db_path = default_db_path(&project_root);
         let exists = db_path.is_file();
         return AuthorityResolution {
             db_path,
@@ -120,7 +124,7 @@ pub fn resolve_authority(
     let mut git_common_found: Option<(PathBuf, Option<PathBuf>)> = None;
 
     while let Some(dir) = cur {
-        let candidate = dir.join(DEFAULT_DB_REL);
+        let candidate = default_db_path(dir);
         if candidate.is_file() {
             return AuthorityResolution {
                 db_path: candidate,
@@ -152,7 +156,7 @@ pub fn resolve_authority(
             };
         }
         if let Some(root) = main_root {
-            let candidate = root.join(DEFAULT_DB_REL);
+            let candidate = default_db_path(&root);
             if candidate.is_file() {
                 return AuthorityResolution {
                     db_path: candidate,
@@ -166,7 +170,7 @@ pub fn resolve_authority(
     }
 
     let project_root = find_git_toplevel(cwd).unwrap_or_else(|| cwd.to_path_buf());
-    let db_path = project_root.join(DEFAULT_DB_REL);
+    let db_path = default_db_path(&project_root);
     AuthorityResolution {
         db_path,
         project_root,
@@ -306,7 +310,7 @@ fn normalize_target_path(target: &Path) -> (PathBuf, PathBuf) {
         let root = infer_project_root_from_db(target);
         (target.to_path_buf(), root)
     } else {
-        (target.join(DEFAULT_DB_REL), target.to_path_buf())
+        (default_db_path(target), target.to_path_buf())
     }
 }
 
