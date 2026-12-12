@@ -1,13 +1,13 @@
 {
   "author": {
-    "name": "virtualonno",
-    "url": "https://github.com/virtualonno/papertiger"
+    "name": "Remilia Corporation",
+    "url": "https://github.com/remiliacorporation"
   },
   "description": "Local-first SQLite task planner with sub-millisecond FTS5 search, revision-aware evidence verification, native MCP, and zero-lock-in GitHub multiplayer.",
   "displayName": "Papertiger",
   "logo": "assets/logo.svg",
   "name": "papertiger",
-  "repository": "https://github.com/virtualonno/papertiger",
+  "repository": "https://github.com/remiliacorporation/papertiger",
   "suggestedPrompts": [
     "Orient with Papertiger and show active and ready tasks",
     "Claim the highest-leverage ready task in Papertiger",

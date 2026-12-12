@@ -1,4 +1,4 @@
-//! Automated architectural boundary ratchet (Dracomink doctrine).
+//! Automated architectural boundary ratchet enforcing workspace dependency and hygiene rules.
 //!
 //! Enforces `.config/boundaries` crate roles, dependency direction, zero forbidden external crates,
 //! `#![forbid(unsafe_code)]`, zero `dbg!`/`todo!`/`unimplemented!` in production sources,

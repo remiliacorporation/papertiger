@@ -401,7 +401,7 @@ impl ProvenanceSource {
     }
 }
 
-/// Four independent evidence judgments (Dracomink "separate judgments" doctrine).
+/// Four independent evidence judgments: integrity, applicability, outcome, and authority.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EvidenceIntegrity {
@@ -623,7 +623,7 @@ pub struct SearchResult {
     pub next_offset: Option<usize>,
 }
 
-/// Attention-routed triage buckets (inspired by Politburo's board groups, computed locally in SQLite).
+/// Attention-routed triage buckets computed locally in SQLite.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AttentionGroup {

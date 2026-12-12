@@ -38,12 +38,12 @@ fn git(dir: &PathBuf, args: &[&str]) {
 #[test]
 fn parses_github_remote_slugs() {
     assert_eq!(
-        parse_github_slug("https://github.com/virtualonno/papertiger.git").as_deref(),
-        Some("virtualonno/papertiger")
+        parse_github_slug("https://github.com/remiliacorporation/papertiger.git").as_deref(),
+        Some("remiliacorporation/papertiger")
     );
     assert_eq!(
-        parse_github_slug("git@github.com:remiliacorporation/politburo.git").as_deref(),
-        Some("remiliacorporation/politburo")
+        parse_github_slug("git@github.com:remiliacorporation/example.git").as_deref(),
+        Some("remiliacorporation/example")
     );
     assert_eq!(parse_github_slug("https://gitlab.com/a/b.git"), None);
 }

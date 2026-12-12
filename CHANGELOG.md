@@ -1203,22 +1203,23 @@ development version and has no public tag or release artifact.
 - Fail-closed schema migration, writer admission, evidence validation, frozen
   evaluator identity, and process-lifecycle refusal paths.
 
-[Unreleased]: https://github.com/virtualonno/papertiger/compare/v1.0.0...HEAD
-[1.0.0]: https://github.com/virtualonno/papertiger/compare/v0.20.0...v1.0.0
-[0.20.0]: https://github.com/virtualonno/papertiger/compare/v0.19.0...v0.20.0
-[0.19.0]: https://github.com/virtualonno/papertiger/compare/v0.18.0...v0.19.0
-[0.18.0]: https://github.com/virtualonno/papertiger/compare/v0.17.1...v0.18.0
-[0.17.1]: https://github.com/virtualonno/papertiger/compare/v0.17.0...v0.17.1
-[0.17.0]: https://github.com/virtualonno/papertiger/compare/v0.16.0...v0.17.0
-[0.16.0]: https://github.com/virtualonno/papertiger/compare/v0.15.0...v0.16.0
-[0.15.0]: https://github.com/virtualonno/papertiger/compare/v0.14.0...v0.15.0
-[0.14.0]: https://github.com/virtualonno/papertiger/compare/v0.13.0...v0.14.0
-[0.13.0]: https://github.com/virtualonno/papertiger/compare/v0.12.1...v0.13.0
-[0.12.1]: https://github.com/virtualonno/papertiger/compare/v0.12.0...v0.12.1
-[0.12.0]: https://github.com/virtualonno/papertiger/compare/v0.11.0...v0.12.0
-[0.11.0]: https://github.com/virtualonno/papertiger/compare/v0.10.0...v0.11.0
-[0.10.0]: https://github.com/virtualonno/papertiger/compare/v0.9.0...v0.10.0
-[0.9.0]: https://github.com/virtualonno/papertiger/compare/v0.7.1...v0.9.0
-[0.7.1]: https://github.com/virtualonno/papertiger/releases/tag/v0.7.1
-[0.7.0]: https://github.com/virtualonno/papertiger/releases/tag/v0.7.0
-[0.5.0]: https://github.com/virtualonno/papertiger/releases/tag/v0.5.0
+[Unreleased]: https://github.com/remiliacorporation/papertiger/compare/v2.0.0...HEAD
+[2.0.0]: https://github.com/remiliacorporation/papertiger/compare/v1.0.0...v2.0.0
+[1.0.0]: https://github.com/remiliacorporation/papertiger/compare/v0.20.0...v1.0.0
+[0.20.0]: https://github.com/remiliacorporation/papertiger/compare/v0.19.0...v0.20.0
+[0.19.0]: https://github.com/remiliacorporation/papertiger/compare/v0.18.0...v0.19.0
+[0.18.0]: https://github.com/remiliacorporation/papertiger/compare/v0.17.1...v0.18.0
+[0.17.1]: https://github.com/remiliacorporation/papertiger/compare/v0.17.0...v0.17.1
+[0.17.0]: https://github.com/remiliacorporation/papertiger/compare/v0.16.0...v0.17.0
+[0.16.0]: https://github.com/remiliacorporation/papertiger/compare/v0.15.0...v0.16.0
+[0.15.0]: https://github.com/remiliacorporation/papertiger/compare/v0.14.0...v0.15.0
+[0.14.0]: https://github.com/remiliacorporation/papertiger/compare/v0.13.0...v0.14.0
+[0.13.0]: https://github.com/remiliacorporation/papertiger/compare/v0.12.1...v0.13.0
+[0.12.1]: https://github.com/remiliacorporation/papertiger/compare/v0.12.0...v0.12.1
+[0.12.0]: https://github.com/remiliacorporation/papertiger/compare/v0.11.0...v0.12.0
+[0.11.0]: https://github.com/remiliacorporation/papertiger/compare/v0.10.0...v0.11.0
+[0.10.0]: https://github.com/remiliacorporation/papertiger/compare/v0.9.0...v0.10.0
+[0.9.0]: https://github.com/remiliacorporation/papertiger/compare/v0.7.1...v0.9.0
+[0.7.1]: https://github.com/remiliacorporation/papertiger/releases/tag/v0.7.1
+[0.7.0]: https://github.com/remiliacorporation/papertiger/releases/tag/v0.7.0
+[0.5.0]: https://github.com/remiliacorporation/papertiger/releases/tag/v0.5.0

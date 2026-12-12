@@ -333,15 +333,15 @@ fn hostile_zero_lock_in_multiplayer_acceptance_suite() {
         }
     }
 
-    // 4. Colleague Maya (zero Papertiger installed) + Politburo worker act directly on GitHub:
-    //    - Politburo worker opens PR #105 targeting issue #2 (public_children[0])
+    // 4. Colleague Maya (zero Papertiger installed) + external automation act directly on GitHub:
+    //    - External worker opens PR #105 targeting issue #2 (public_children[0])
     //    - Maya edits issue #2's acceptance criteria while Onno edits issue #2's title offline (disjoint!)
     //    - Maya AND Onno both edit issue #3's outcome (true conflict!)
     //    - Maya rewrites issue #4 into unstructured free-form prose
     //    - Maya adds a brand-new sub-issue #99 under root issue #1
     {
         let mut st = gh.state.lock().unwrap();
-        // Politburo PR + Maya acceptance edit on issue #2
+        // External PR + Maya acceptance edit on issue #2
         let i2 = st.issues.get_mut(&2).unwrap();
         i2.linked_prs.push(ObservedPr {
             number: 105,
@@ -350,7 +350,7 @@ fn hostile_zero_lock_in_multiplayer_acceptance_suite() {
             is_draft: false,
             head_oid: Some("b".repeat(40)),
             checks_state: Some("SUCCESS".into()),
-            author: Some("politburo-bot".into()),
+            author: Some("ci-worker-bot".into()),
         });
         i2.body
             .push_str("\n## Acceptance\n\n- [ ] Handle EOF cleanly\n");
@@ -435,14 +435,14 @@ fn hostile_zero_lock_in_multiplayer_acceptance_suite() {
         }]
     );
 
-    // Verify Politburo PR #105 appears in local `inbox().ready_to_review`!
+    // Verify external PR #105 appears in local `inbox().ready_to_review`!
     let inbox = store.inbox(None, 5).unwrap();
     assert!(
         inbox
             .ready_to_review
             .iter()
             .any(|i| i.title.contains("Public milestone 1")),
-        "Politburo PR should route task to ready_to_review"
+        "external PR should route task to ready_to_review"
     );
     assert!(!inbox.conflicts.is_empty(), "conflicts surfaced in inbox");
 

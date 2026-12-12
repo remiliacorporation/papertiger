@@ -282,7 +282,7 @@ fn install_and_check_clean_legacy_plugin_duplicates() {
 }
 
 #[test]
-fn dracomink_and_multitiger_cli_json_contracts_work_drop_in() {
+fn v1_consumer_cli_json_contracts_work_drop_in() {
     let dir = temp_dir("downstream_contracts");
     assert!(run_pt(&dir, &["init"]).status.success());
     assert!(
@@ -291,7 +291,7 @@ fn dracomink_and_multitiger_cli_json_contracts_work_drop_in() {
             .success()
     );
 
-    // 1. Multitiger `add ... --intent-file - --json`
+    // 1. `add ... --intent-file - --json`
     let mut add_child = Command::new(pt_bin())
         .current_dir(&dir)
         .args([
@@ -321,7 +321,7 @@ fn dracomink_and_multitiger_cli_json_contracts_work_drop_in() {
     assert_eq!(add_json["events"][0]["task"]["seq"], 1);
     assert_eq!(add_json["events"][0]["task"]["handle"], "F-1");
 
-    // 2. Dracomink `decompose F-1 --outline-file - --json` with papertiger.task_outline.v2
+    // 2. `decompose F-1 --outline-file - --json` with papertiger.task_outline.v2
     let outline = json!({
         "schema": "papertiger.task_outline.v2",
         "why": "Split into child",
@@ -352,7 +352,7 @@ fn dracomink_and_multitiger_cli_json_contracts_work_drop_in() {
     let dec_json: Value = serde_json::from_slice(&dec_out.stdout).unwrap();
     assert_eq!(dec_json["created"][0]["handle"], "C-2");
 
-    // 3. Multitiger `note 2 --text-file -` + `reference add 2 <loc> --kind input`
+    // 3. `note 2 --text-file -` + `reference add 2 <loc> --kind input`
     let mut note_child = Command::new(pt_bin())
         .current_dir(&dir)
         .args(["note", "2", "--text-file", "-", "--model", "astra-6.3"])
@@ -384,7 +384,7 @@ fn dracomink_and_multitiger_cli_json_contracts_work_drop_in() {
         .success()
     );
 
-    // 4. Dracomink `show F-1 --json` emits top-level `papertiger.task_context.v9`
+    // 4. `show F-1 --json` emits top-level `papertiger.task_context.v9`
     let show = run_pt(&dir, &["show", "F-1", "--json"]);
     assert!(show.status.success());
     let show_json: Value = serde_json::from_slice(&show.stdout).unwrap();
@@ -394,7 +394,7 @@ fn dracomink_and_multitiger_cli_json_contracts_work_drop_in() {
     assert!(show_json["dependencies"].is_array());
     assert!(show_json["gates"].is_array());
 
-    // 5. Multitiger `list --plan eng --after-cursor 0 --json` emits `papertiger.task_list.v2`
+    // 5. `list --plan eng --after-cursor 0 --json` emits `papertiger.task_list.v2`
     let list = run_pt(
         &dir,
         &["list", "--plan", "eng", "--after-cursor", "0", "--json"],
@@ -405,7 +405,7 @@ fn dracomink_and_multitiger_cli_json_contracts_work_drop_in() {
     assert_eq!(list_json["plan"]["title"], "Engineering");
     assert_eq!(list_json["tasks"].as_array().unwrap().len(), 2);
 
-    // 6. Dracomink `commit list C-2` and parent container auto-close once child finishes
+    // 6. `commit list C-2` and parent container auto-close once child finishes
     assert!(run_pt(&dir, &["start", "C-2"]).status.success());
     let oid = "a".repeat(40);
     assert!(
