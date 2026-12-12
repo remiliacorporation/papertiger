@@ -1,44 +1,37 @@
-[package]
-name = "papertiger"
-version.workspace = true
-edition.workspace = true
-rust-version.workspace = true
-description = "SQLite-backed task planning for engineering work that must stay truthful across sessions."
-readme = "README.md"
-repository.workspace = true
-license.workspace = true
-publish = false
-
 [workspace]
 resolver = "3"
 members = [
-    ".",
-    "crates/papertiger-mise",
+    "crates/papertiger-core",
+    "crates/papertiger-store",
+    "crates/papertiger-git",
+    "crates/papertiger-github",
+    "crates/papertiger-ops",
+    "crates/papertiger-mcp",
+    "crates/papertiger-cli",
 ]
-default-members = ["."]
+default-members = ["crates/papertiger-cli"]
 
 [workspace.package]
-version = "1.0.0"
+version = "2.0.0"
 edition = "2024"
 rust-version = "1.95"
 repository = "https://github.com/virtualonno/papertiger"
 license = "AGPL-3.0-only"
 
-[dependencies]
-anyhow = "1"
-chrono = "0.4"
-clap = { version = "4", features = ["derive"] }
-rusqlite = { version = "0.40.1", features = ["backup", "bundled", "functions"] }
+[workspace.dependencies]
+papertiger-core = { path = "crates/papertiger-core" }
+papertiger-store = { path = "crates/papertiger-store" }
+papertiger-git = { path = "crates/papertiger-git" }
+papertiger-github = { path = "crates/papertiger-github" }
+papertiger-ops = { path = "crates/papertiger-ops" }
+papertiger-mcp = { path = "crates/papertiger-mcp" }
+rusqlite = { version = "0.40.1", default-features = false, features = ["bundled", "backup", "functions", "cache"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-semver = "1"
-sha2 = "0.10"
 
-[target.'cfg(unix)'.dependencies]
-libc = "0.2"
-
-[target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading"] }
-
-[dev-dependencies]
-jsonschema = { version = "0.56", default-features = false }
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

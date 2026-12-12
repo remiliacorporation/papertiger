@@ -1,0 +1,27 @@
+#![forbid(unsafe_code)]
+
+pub mod digest;
+pub mod error;
+pub mod model;
+pub mod privacy;
+pub mod time;
+pub mod tokenizer;
+pub mod work;
+
+#[cfg(test)]
+mod tests;
+
+pub use digest::{Sha256, chain_commitment, hash_file_sha256, sha256_hex, validate_sha256};
+pub use error::{ErrorCode, PtError, PtResult};
+pub use model::*;
+pub use privacy::{Leak, LeakClass, find_leak, require_leak_free};
+pub use time::{
+    ParsedTimestamp, build_uuid_v7, format_rfc3339_utc_millis, new_uuid_v7, now_rfc3339,
+    now_unix_millis, parse_rfc3339, validate_uuid_v7,
+};
+pub use tokenizer::{QueryClass, classify_query, levenshtein_bounded, tokenize_engineering};
+pub use work::{
+    AcceptanceCriterion, ParsedGitHubIssue, ReconcileOutcome, VerificationSpec, WorkBinding,
+    WorkConflict, WorkContract, WorkObservation, WorkRevision, parse_github_markdown,
+    reconcile_three_way, render_github_markdown, render_public_brief,
+};

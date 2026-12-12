@@ -1,0 +1,47 @@
+# Papertiger workspace crate roles and dependency boundaries.
+# Modeled on Dracomink's .config/boundaries and enforced on every `cargo test`
+# by crates/papertiger-cli/tests/boundaries.rs over `cargo metadata --no-deps`.
+#
+# Roles:
+#   core       pure domain types, SHA-256, RFC3339 time, tokenizer, leak guard,
+#              portable work contracts and 3-way reconciliation (no SQLite, no I/O)
+#   store      SQLite WAL + FTS5 authority, migrations, materialized projections
+#   adapter    external system adapters (local Git plumbing, GitHub via `gh`)
+#   verbs      unified outcome-oriented verb dispatcher and wire formatters
+#   transport  stdio JSON-RPC 2.0 MCP server over `verbs`
+#   bin        single native CLI binary, Rust hooks, installer (composition root)
+#
+# Rules:
+#   1. Every workspace crate is declared below with one role.
+#   2. `core` depends on no other workspace crate and no external crate beyond serde/serde_json.
+#   3. `store` depends only on `core`.
+#   4. `adapter` crates depend only on `core` (and `store` when persisting sync state).
+#   5. `verbs` depends only on `core`, `store`, and `adapter` crates — never `transport` or `bin`.
+#   6. `transport` depends only on `core` and `verbs` — never `store` or `adapter` directly.
+#   7. Forbidden external dependencies never appear anywhere in the workspace graph:
+#      clap, chrono, semver, anyhow, ed25519-dalek, tempfile, tokio, reqwest,
+#      hyper, git2, windows-sys, libc, sha2.
+#   8. All crates outside `allow-unsafe` forbid `unsafe` code (`#![forbid(unsafe_code)]`).
+#   9. Production `src/**/*.rs` forbids `dbg!`, `todo!`, and `unimplemented!`.
+
+crate papertiger-core core
+crate papertiger-store store
+crate papertiger-git adapter
+crate papertiger-github adapter
+crate papertiger-ops verbs
+crate papertiger-mcp transport
+crate papertiger-cli bin
+
+forbid-ext clap
+forbid-ext chrono
+forbid-ext semver
+forbid-ext anyhow
+forbid-ext ed25519-dalek
+forbid-ext tempfile
+forbid-ext tokio
+forbid-ext reqwest
+forbid-ext hyper
+forbid-ext git2
+forbid-ext windows-sys
+forbid-ext libc
+forbid-ext sha2

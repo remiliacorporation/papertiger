@@ -3,8 +3,8 @@
     "SessionStart": [
       {
         "type": "command",
-        "command": "node ./hook.mjs",
-        "timeout": 10
+        "command": "papertiger hook session-start",
+        "timeout": 5
       }
     ]
   }

@@ -1,4 +1,4 @@
-"""Package a Papertiger release as one installable skill directory.
+"""Package a Papertiger 2.0 release as one installable skill directory.
 
     python scripts/package_skill.py <release-binary-dir> <destination>
 
@@ -7,15 +7,9 @@ ending in .zip or .tar.gz whose single top-level entry is `papertiger/`:
 
     papertiger/SKILL.md
     papertiger/references/agent_integration.md
-    papertiger/bin/papertiger[.exe], papertiger/bin/papertiger-mise[.exe]
-    papertiger/README.md, CHANGELOG.md, MISE.md and the licenses
+    papertiger/bin/papertiger[.exe]
+    papertiger/README.md, CHANGELOG.md and the licenses
     papertiger/papertiger-release.json
-
-The manifest names the version and the SHA-256 of every other file.
-`bin/papertiger install` verifies the directory against it, then writes exact
-copies to every agent skills directory and a PATH directory; `install --check`
-reports each copy's divergence. Integrity of the download itself is the
-release archive's checksum.
 """
 import hashlib
 import json
@@ -28,8 +22,8 @@ import zipfile
 from pathlib import Path
 
 TOOL = 'papertiger'
-BINARIES = ('papertiger', 'papertiger-mise')
-DOCUMENTS = ('README.md', 'CHANGELOG.md', 'MISE.md', 'LICENSE', 'LICENSE-SSL', 'LICENSE-VPL')
+BINARIES = ('papertiger',)
+DOCUMENTS = ('README.md', 'CHANGELOG.md', 'LICENSE', 'LICENSE-SSL', 'LICENSE-VPL')
 SOURCE = Path(__file__).resolve().parents[1]
 MANIFEST = 'papertiger-release.json'
 
@@ -59,7 +53,7 @@ def write_manifest(skill: Path) -> None:
         path.relative_to(skill).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
         for path in sorted(skill.rglob('*')) if path.is_file()
     }
-    document = {'schema': 'papertiger.release.v1', 'version': version, 'files': files}
+    document = {'schema': 'papertiger.release.v2', 'version': version, 'files': files}
     (skill / MANIFEST).write_text(json.dumps(document, indent=2) + '\n', encoding='utf-8', newline='\n')
 
 

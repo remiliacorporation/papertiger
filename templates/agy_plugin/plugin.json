@@ -1,0 +1,17 @@
+{
+  "author": {
+    "name": "virtualonno",
+    "url": "https://github.com/virtualonno/papertiger"
+  },
+  "description": "Local-first SQLite task planner with sub-millisecond FTS5 search, revision-aware evidence verification, native MCP, and zero-lock-in GitHub multiplayer.",
+  "displayName": "Papertiger",
+  "logo": "assets/logo.svg",
+  "name": "papertiger",
+  "repository": "https://github.com/virtualonno/papertiger",
+  "suggestedPrompts": [
+    "Orient with Papertiger and show active and ready tasks",
+    "Claim the highest-leverage ready task in Papertiger",
+    "Sync shared Papertiger work with GitHub and check conflicts"
+  ],
+  "version": "2.0.0"
+}

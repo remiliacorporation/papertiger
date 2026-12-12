@@ -1,104 +1,66 @@
 # Papertiger — Agent Instructions
 
-Local task planning (`papertiger`) plus the opt-in candidate-evaluation
-campaign runtime (`papertiger-mise`). Rust + SQLite, no server. Two binaries,
-two separate SQLite authorities, one workspace.
+Local-first SQLite task planner (`papertiger`) with sub-millisecond FTS5 search,
+revision-aware evidence verification, native stdio MCP, and zero-lock-in GitHub
+multiplayer. Single Rust binary, seven modular workspace crates, no server.
 
 ## How To Use This File
 
-This file is the always-loaded contract. Load operational detail only when
-needed:
+This file is the always-loaded repository contract. Load operational details
+only when needed:
 
-- **Planner usage**: `templates/agent_integration.md` (the operating contract setup installs).
-- **Human changelogs**: the `changelog` skill.
-- **Mise campaigns**: `MISE.md` (generational model, evidence contract,
-  promotion boundary). Ordinary planning work never needs it.
-- **Live truth**: `papertiger status` / `focus` / `show <N> --json`, never
-  markdown. This repository's plan is `state/papertiger.sqlite`.
+- **Planner usage**: `templates/skills/papertiger/SKILL.md` and
+  `templates/agent_integration.md`.
+- **Architecture boundaries**: `.config/boundaries` (enforced on every
+  `cargo test` by `crates/papertiger-cli/tests/boundaries.rs`).
+- **Live truth**: `papertiger orient` / `inbox` / `show <id>`, never markdown.
+  This repository's authority is `state/papertiger.sqlite` (schema v15).
 
-**Do not grow this file with operational detail.** New commands, flags, and
-contracts go to the document that owns them; this file gets at most a one-line
-discovery trigger plus pointer. Keep `AGENTS.md` and `CLAUDE.md` byte-identical and
-each under 32 KiB.
+**Do not grow this file with operational detail.** Keep `AGENTS.md` and
+`CLAUDE.md` byte-identical and each under 32 KiB.
 
 ## Hard Rules
 
 - **Never run `git clean` in this repository.** `state/` is Git-ignored:
-  `-x`/`-X` irrecoverably delete the planning database, the Mise database, and
-  the content-addressed evidence store. Delete explicit paths with `rm -f`;
-  never sweep.
-- `state/papertiger.sqlite`, `state/papertiger-mise.sqlite`, and
-  `state/papertiger-mise-objects/` are mutated **only** through their
-  binaries' commands and public APIs. Direct SQLite or CAS writes are outside
-  the trust boundary — they can mint evidence the runtime would refuse. If a
-  database is missing or schema-empty where work clearly existed, stop and ask
-  the operator; never initialize a fresh authority in its place.
-- `papertiger init` is the only migration path. Read commands refuse older
-  schemas with the exact command to run; run it deliberately, never as a
-  reflex inside a script.
-- Every planner write records the model that authored it: pass `--model
-  <your-model-id>` or launch with `PAPERTIGER_MODEL` set (`human` only for
-  manual operator use, refused inside a harness). Harness, session and the
-  default actor label come from the environment. Authorship is event
-  provenance, never task ownership or session liveness.
-- One canonical planning worktree owns the DB. Never initialize or mutate a
-  forked copy from another worktree; `export` is transfer/recovery, not a
-  second authority.
+  `-x`/`-X` irrecoverably deletes `state/papertiger.sqlite`. Delete explicit
+  paths with `rm -f`; never sweep.
+- `state/papertiger.sqlite` is mutated **only** through `papertiger` commands
+  and `papertiger-store` public APIs (enforced by SQLite admission triggers).
+  If a database is missing or schema-empty where work clearly existed, stop and
+  ask the operator; never initialize a fresh authority over missing history.
+- `papertiger init` is the only schema migration path (`v14 -> v15` runs
+  in-place and losslessly). Read commands refuse older schemas with the exact
+  command to run; run `init` deliberately after taking a `backup`.
+- One canonical planning worktree owns the DB. Linked worktrees and routed
+  companion repos resolve to the canonical authority automatically; never
+  initialize a second planner inside a linked worktree.
+- Keep Papertiger task handles (`F-441`, `G-447`) and agent session IDs out of
+  shared Git commits, pull requests, changelogs, and public issue bodies.
 
-## Planning Use in This Repository
+## Coding & Architecture Contract
 
-- Invoke the installed Papertiger skill's `bin/papertiger[.exe]`; a build in
-  `target/` is a development artifact, never this repository's planner.
-- Roadmap prose, handoff notes, and memories are orientation only: when they
-  disagree with the DB, the DB wins and the prose gets corrected. Markdown
-  carries doctrine, never task status.
-
-## Coding Contract
-
-- Toolchain is pinned by `rust-toolchain.toml`. Run the `## Verification`
-  gates before claiming done; clippy warnings are defects.
-- **Fail-closed is the project standard.** No error swallowing, no optimistic
-  defaults, no converting an integrity failure into a score or a skipped
-  check. A refusal path is a feature with tests, not dead weight.
-- **Doc–code honesty rule.** `MISE.md` and `README.md` state capabilities in
-  the present tense only when the code enforces them and a test proves it.
-  Aspirational behavior is written as an explicit gap ("until X lands").
-  When review finds an overclaim, fixing the sentence is part of the fix.
-- Naming: live vocabulary is runtime, scheduler, executor, supervisor,
-  adapter, classifier, authority. No metaphor placeholders; one concept has
-  one canonical name across CLI, schema, code, and docs; renames are full
-  cutovers with no compatibility aliases.
-- Prefer cohesive owned subsystems over monolith growth. Keep Git
-  materialization in `git_materialization.rs`, path identity in
-  `path_identity.rs`, and lifecycle fixtures in `lifecycle_tests.rs`; do not
-  recombine them. Split new behavior where it has a distinct authority or
-  invariant boundary, not merely to move lines. Never add a second copy of an
-  existing helper (`sha256`, `validate_sha256`, bounded capture) — hoist to a
-  shared module instead.
-- Every public refusal message names the corrective command or the exact
-  missing input. That standard already exists in the codebase; match it.
-
-## Mise Integrity Boundaries
-
-- A nomination is evidence, never promotion. Nothing in this repo may close a
-  Papertiger gate, advance a branch, or "deploy" from a Mise result; promotion
-  requires the separate operator-owned proof path, which is deliberately
-  fail-closed today.
-- Shadow evidence (historical or domain) is permanently decision-ineligible.
-  Never present it as qualification, and never weaken a
-  `decision_eligible=false` invariant to make a demo work.
-- A consuming project's campaign state lives in that project's tree, not in
-  this repository's `state/`.
-- Campaign IDs follow MISE.md's subject-objective-attempt convention; never
-  encode Papertiger task numbers, containment, disposition, or inferred generation.
-- The campaign manifest freezes its outer judge (the driver binary's own path
-  and hash). Rebuilding a driver invalidates its campaign by design; plan
-  campaign runs after the binary is final, not before.
+- Toolchain is pinned by `rust-toolchain.toml` (`rust-version = "1.95"`). Run
+  `## Verification` before claiming done; clippy warnings are defects.
+- **Workspace modularity**: All 7 crates (`papertiger-core`, `papertiger-store`,
+  `papertiger-git`, `papertiger-github`, `papertiger-ops`, `papertiger-mcp`,
+  `papertiger-cli`) obey `.config/boundaries`, `#![forbid(unsafe_code)]`, and
+  minimal external dependencies (`rusqlite`, `serde`, `serde_json` only).
+- **Fail-closed standard**: No error swallowing, no silent fallbacks, no
+  overwriting concurrent remote edits. `finish`/`done` refuses unstarted
+  `proposed` tasks, blank outcomes, open gates/deps/children, and unresolved
+  proof-invalidating remote conflicts; use `record` for retrospective work.
+- **Doc–code honesty**: `README.md`, `SKILL.md`, and `CHANGELOG.md` state
+  capabilities in the present tense only when code enforces them and tests prove
+  them.
+- **Zero-lock-in multiplayer**: `share` compiles leak-checked `work.contract.v1`
+  items into clean native GitHub Issues/Sub-issues/`blocked_by` with zero
+  Papertiger markup. Colleagues who never install Papertiger edit GitHub
+  normally; `sync` reconciles via 3-way merge and materializes explicit
+  `work_conflicts` rather than clobbering edits.
 
 ## Verification
 
     cargo fmt --all -- --check
-    cargo clippy --workspace --all-targets
+    cargo clippy --workspace --all-targets -- -D warnings
     cargo test --workspace
-    cargo test -p papertiger-mise --test deterministic_dogfood -- --ignored --test-threads=1
-    <installed skill>/bin/papertiger audit
+    papertiger audit --deep

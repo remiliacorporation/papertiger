@@ -1,0 +1,12 @@
+[package]
+name = "papertiger-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+description = "Pure domain model, FIPS 180-4 SHA-256, RFC3339 time, engineering tokenizer, leak guard, and portable multiplayer work algebra for Papertiger."
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true

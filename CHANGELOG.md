@@ -6,6 +6,37 @@ All notable user-visible changes are documented here. Papertiger follows
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-12
+
+Ground-up architectural overhaul to a seven-crate modular Rust workspace (`papertiger-core`, `papertiger-store`, `papertiger-git`, `papertiger-github`, `papertiger-ops`, `papertiger-mcp`, `papertiger-cli`), single native binary, schema v15 with lossless in-place migration from v14, sub-millisecond reads and hybrid FTS5 search, revision-aware evidence verification, native stdio MCP, native Rust hooks, and zero-lock-in GitHub multiplayer.
+
+### Added
+
+- **Materialized projections & O(1) commitment chain**: `task_summary`, `plan_summary`, and incrementally chained SHA-256 `event_commitments` eliminate full-history re-hashing on reads while preserving end-to-end cryptographic verification under `audit --deep`.
+- **3-stage hybrid engineering search (`find` / `search`)**: Exact identity fast-path (task handles, commit OID prefixes, URLs, tags), dual FTS5 indexes (`task_fts` + `event_fts`) with CamelCase/snake_case/path tokenization, bounded Levenshtein typo fallback, `--near <id>` graph-proximity ranking, and full pagination with zero match-cap bails.
+- **Zero-lock-in GitHub multiplayer (`share`, `sync`, `conflicts`, `resolve`, `public-brief`)**: Compiles leak-checked `work.contract.v1` subtrees to clean native GitHub Issues, sub-issues, and `blocked_by` edges via `gh` with zero Papertiger markup or private notes; crash-resumable outbox draining; colleague/PR observation into `inbox`; honest 3-way reconciliation; colleague sub-issue import; and explicit `work_conflicts` materialization instead of overwriting concurrent edits.
+- **Attention-routed triage (`inbox`) & answer-first orientation (`orient`)**: Local SQLite triage buckets (`needs_you`, `conflicts`, `ready_to_review`, `running`, `ready`, `waiting`) and strictly subtree-bounded `brief`.
+- **Four-judgment evidence verification (`evidence verify` / `record`)**: Independent `Integrity`, `Applicability`, `Outcome`, and `Authority` judgments supporting `file:` (auto-hashed on gate resolution), `note:@<event_id>` (verified against `canonical_events`), `commit:<oid>`, and `pr:` with exact-commit and declared-scope `git diff` staleness detection.
+- **Native stdio JSON-RPC 2.0 MCP server (`papertiger mcp`)**: Exposes 9 outcome tools and compact resources directly over `papertiger-ops` with zero async runtime overhead.
+- **Native Rust session hook (`papertiger hook session-start`)**: Replaces Node.js `hook.mjs`, properly percent-decodes Windows/POSIX `file://` URIs with spaces, and emits compact `<=120`-token delimited state.
+- **Atomic claiming, batch decomposition & retrospective recording**: `claim --next` with TTL expiry, `decompose` from JSON outlines in one transaction, `record` for retrospective work, `commands [words]` discovery, and compact per-verb `schema [<verb>]`.
+- **Automated architectural boundary ratchet**: `.config/boundaries` enforced on every `cargo test`, `#![forbid(unsafe_code)]` workspace-wide, and direct production dependencies reduced to `rusqlite`, `serde`, and `serde_json`.
+
+### Changed
+
+- Schema upgraded from v14 to v15 (`papertiger init` migrates in place losslessly, archiving any legacy `task_mise_projections` rows into `meta`).
+- Optional zero-friction provenance: missing `--model` is no longer refused on writes; session, harness, actor, and optional model are recorded once in `sessions` and summarized via `stats --by model`.
+- Strict completion discipline: `finish` (`done`) now refuses unstarted `proposed` tasks, blank outcomes, open obligations, and unresolved proof-invalidating remote conflicts.
+- `note` refuses ambiguous single-argument invocations instead of silently creating global notes.
+- Zero-subprocess `.git` and linked-worktree authority discovery on hot read paths; `--project-root` honestly reports missing authorities.
+- Self-contained `papertiger install` and `install --check` work from `PATH` and clean up duplicate Antigravity plugin skill copies and legacy `hook.mjs`.
+
+### Removed
+
+- Standalone `papertiger-mise` binary, `crates/papertiger-mise`, `MISE.md`, and core Mise projection glue (preserved at Git tag `archive/mise-v1`).
+- Standalone `models` subcommand (replaced by `stats --by model`).
+- Heavy external CLI/crypto/time dependencies (`clap`, `chrono`, `semver`, `anyhow`, `sha2`, `ed25519-dalek`, `tempfile`, `windows-sys`, `libc`) and Node.js `hook.mjs`.
+
 ## [1.0.0] - 2026-10-30
 
 Planner schema v14, Mise schema v11 and dump format `papertiger.dump.v11`.
