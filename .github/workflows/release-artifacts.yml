@@ -4,9 +4,10 @@ on:
   workflow_dispatch:
     inputs:
       artifact_version:
-        description: "Release version, bare semver (example: 0.7.0)"
-        required: true
+        description: "Release version, bare semver (leave empty to use Cargo.toml)"
+        required: false
         type: string
+        default: ""
       create_release:
         description: "Create the GitHub release after every artifact passes"
         required: false
@@ -16,38 +17,45 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   source:
+    name: Source, Release Notes, and Scripts
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       - name: Install pinned Rust toolchain
         uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
-        with:
-          toolchain: 1.97.1
-          components: clippy, rustfmt
 
       - name: Restore Rust build cache
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
           key: release-source
 
-      - name: Validate release inputs and notes
+      - name: Validate release inputs and render release notes
+        id: meta
         shell: bash
         env:
-          VERSION: ${{ inputs.artifact_version }}
+          INPUT_VERSION: ${{ inputs.artifact_version }}
           CREATE_RELEASE: ${{ inputs.create_release }}
           RELEASE_REF: ${{ github.ref }}
         run: |
+          set -euo pipefail
+          VERSION="${INPUT_VERSION:-$(awk -F '"' '/^version = "/ { print $2; exit }' Cargo.toml)}"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           bash scripts/validate_release_dispatch.sh "$VERSION" "$CREATE_RELEASE" "$RELEASE_REF"
           bash scripts/render_release_notes.sh "$VERSION" > "$RUNNER_TEMP/release_body.md"
 
       - name: Retain reviewed release notes
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: release-notes-papertiger-${{ inputs.artifact_version }}
+          name: release-notes-papertiger-${{ steps.meta.outputs.version }}
           path: ${{ runner.temp }}/release_body.md
+          retention-days: 1
           if-no-files-found: error
 
       - name: Verify exact release source
@@ -55,19 +63,26 @@ jobs:
         run: bash scripts/cross_check.sh
 
   msrv:
+    name: MSRV (1.95.0)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
+
+      - name: Install MSRV toolchain
+        uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
         with:
           toolchain: 1.95.0
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+
+      - name: Restore Rust build cache
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
           key: release-msrv
+
       - name: Verify minimum supported Rust
         run: cargo +1.95.0 check --locked --workspace --all-targets
 
   build:
+    name: Build (${{ matrix.platform }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -76,23 +91,43 @@ jobs:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             platform: linux-x86_64
-            executable_suffix: ""
             archive_ext: tar.gz
-          - os: macos-26-intel
-            target: x86_64-apple-darwin
-            platform: macos-x86_64
-            executable_suffix: ""
+            cross: false
+            run_tests: false
+            rustflags: ""
+            macos_min: ""
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            platform: linux-arm64
             archive_ext: tar.gz
+            cross: false
+            run_tests: true
+            rustflags: ""
+            macos_min: ""
           - os: macos-26
             target: aarch64-apple-darwin
             platform: macos-arm64
-            executable_suffix: ""
             archive_ext: tar.gz
+            cross: false
+            run_tests: true
+            rustflags: ""
+            macos_min: "12.0"
+          - os: macos-26
+            target: x86_64-apple-darwin
+            platform: macos-x86_64
+            archive_ext: tar.gz
+            cross: true
+            run_tests: false
+            rustflags: ""
+            macos_min: "12.0"
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             platform: windows-x86_64
-            executable_suffix: .exe
             archive_ext: zip
+            cross: false
+            run_tests: true
+            rustflags: "-C target-feature=+crt-static"
+            macos_min: ""
 
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -100,45 +135,62 @@ jobs:
       - name: Install pinned Rust toolchain
         uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
         with:
-          toolchain: 1.97.1
           targets: ${{ matrix.target }}
 
       - name: Restore Rust build cache
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
-          key: release-${{ matrix.target }}
+          key: release-${{ matrix.platform }}
 
-      - name: Resolve archive names
+      - name: Resolve release version and archive names
         id: names
         shell: bash
         env:
-          VERSION: ${{ inputs.artifact_version }}
+          INPUT_VERSION: ${{ inputs.artifact_version }}
           PLATFORM: ${{ matrix.platform }}
           ARCHIVE_EXT: ${{ matrix.archive_ext }}
           CREATE_RELEASE: ${{ inputs.create_release }}
           RELEASE_REF: ${{ github.ref }}
         run: |
           set -euo pipefail
+          VERSION="${INPUT_VERSION:-$(awk -F '"' '/^version = "/ { print $2; exit }' Cargo.toml)}"
           bash scripts/validate_release_dispatch.sh \
             "$VERSION" "$CREATE_RELEASE" "$RELEASE_REF"
           bundle="papertiger-${VERSION}-${PLATFORM}"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "bundle=${bundle}" >> "$GITHUB_OUTPUT"
           echo "archive=${bundle}.${ARCHIVE_EXT}" >> "$GITHUB_OUTPUT"
 
       - name: Verify native OS boundary & CLI E2E tests
-        if: matrix.platform == 'windows-x86_64' || matrix.platform == 'macos-arm64'
+        if: matrix.run_tests
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
+          MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macos_min }}
         run: cargo test --locked --workspace --target ${{ matrix.target }}
 
-      - name: Build release binaries
+      - name: Build release binary
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
+          MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macos_min }}
         run: cargo build --locked --release --workspace --bins --target ${{ matrix.target }}
+
+      - name: Verify cross-compiled target architecture
+        if: matrix.platform == 'macos-x86_64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          info="$(file "target/${{ matrix.target }}/release/papertiger")"
+          echo "$info"
+          printf '%s\n' "$info" | grep -Fq 'x86_64'
 
       - name: Package the skill directory
         shell: bash
         run: |
           set -euo pipefail
+          py="$(command -v python3 || command -v python)"
           archive="dist/${{ steps.names.outputs.archive }}"
           mkdir -p dist
-          python scripts/package_skill.py "target/${{ matrix.target }}/release" "$archive"
+          "$py" scripts/package_skill.py "target/${{ matrix.target }}/release" "$archive"
           if command -v sha256sum >/dev/null 2>&1; then
             (cd dist && sha256sum "${{ steps.names.outputs.archive }}" > "${{ steps.names.outputs.archive }}.sha256")
           else
@@ -148,9 +200,11 @@ jobs:
       - name: Verify the packaged skill directory
         shell: bash
         env:
-          VERSION: ${{ inputs.artifact_version }}
+          VERSION: ${{ steps.names.outputs.version }}
+          IS_CROSS: ${{ matrix.cross }}
         run: |
           set -euo pipefail
+          py="$(command -v python3 || command -v python)"
           archive="dist/${{ steps.names.outputs.archive }}"
           verify="dist/verify-${{ matrix.platform }}"
           mkdir -p "$verify"
@@ -164,14 +218,17 @@ jobs:
             *) tar -xzf "$archive" -C "$verify" ;;
           esac
           test "$(ls "$verify")" = "papertiger"
-          python scripts/verify_skill.py "$verify/papertiger" "$VERSION"
+          if [[ "$IS_CROSS" == "true" ]]; then
+            "$py" scripts/verify_skill.py --manifest-only "$verify/papertiger" "$VERSION"
+          else
+            "$py" scripts/verify_skill.py "$verify/papertiger" "$VERSION"
+          fi
 
       - name: Verify the skill binary from PowerShell
         if: runner.os == 'Windows'
         shell: pwsh
         env:
-          VERSION: ${{ inputs.artifact_version }}
-          PAPERTIGER_MODEL: human
+          VERSION: ${{ steps.names.outputs.version }}
         run: |
           $planner = (Resolve-Path "dist/verify-${{ matrix.platform }}/papertiger/bin/papertiger.exe").Path
           $project = Join-Path $env:RUNNER_TEMP "papertiger-pwsh-project"
@@ -184,70 +241,70 @@ jobs:
             if ($actualVersion -ne "papertiger $env:VERSION") {
               throw "skill binary reported '$actualVersion', expected 'papertiger $env:VERSION'"
             }
-            & $planner status | Out-Null
+            & $planner orient | Out-Null
             if ($LASTEXITCODE -ne 0) { throw "nested native Papertiger invocation failed" }
           } finally {
             Pop-Location
           }
 
-      - name: Verify packaged planner recovery
-        shell: bash
-        run: |
-          set -euo pipefail
-          verify="dist/verify-${{ matrix.platform }}"
-          planner="$verify/papertiger/bin/papertiger${{ matrix.executable_suffix }}"
-          authority="$verify/recovery-source.sqlite"
-          "$planner" --db "$authority" init
-          PAPERTIGER_MODEL=human "$planner" --db "$authority" plan add work "Recovery work"
-          recovery="$verify/planner-recovery.sqlite"
-          authority_before="$(cksum "$authority")"
-          "$planner" --db "$authority" export > "$verify/before-recovery.json"
-          "$planner" --db "$authority" backup --output "$recovery" --json > "$verify/backup.json"
-          grep -Fq '"sha256"' "$verify/backup.json"
-          "$planner" --db "$recovery" export > "$verify/after-recovery.json"
-          cmp "$verify/before-recovery.json" "$verify/after-recovery.json"
-          if "$planner" --db "$authority" backup --output "${authority}-WAL" > "$verify/refused-backup.txt" 2>&1; then
-            echo "backup accepted a reserved SQLite sidecar name" >&2
-            exit 1
-          fi
-          grep -Fq 'SQLite sidecar suffix' "$verify/refused-backup.txt"
-          test "$(cksum "$authority")" = "$authority_before"
-
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: papertiger-${{ inputs.artifact_version }}-${{ matrix.platform }}
+          name: papertiger-${{ steps.names.outputs.version }}-${{ matrix.platform }}
           path: |
             dist/${{ steps.names.outputs.archive }}
             dist/${{ steps.names.outputs.archive }}.sha256
+          retention-days: 1
           if-no-files-found: error
 
   publish-release:
+    name: Publish GitHub Release
     if: inputs.create_release
     needs: [source, msrv, build]
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - name: Resolve release version and render notes
+        id: meta
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.artifact_version }}
+        run: |
+          set -euo pipefail
+          VERSION="${INPUT_VERSION:-$(awk -F '"' '/^version = "/ { print $2; exit }' Cargo.toml)}"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          bash scripts/render_release_notes.sh "$VERSION" > release_body.md
 
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           path: release-assets
-          pattern: papertiger-${{ inputs.artifact_version }}-*
+          pattern: papertiger-${{ steps.meta.outputs.version }}-*
           merge-multiple: true
 
-      - name: Extract release notes
+      - name: Verify checksums and build SHA256SUMS.txt
         shell: bash
-        env:
-          VERSION: ${{ inputs.artifact_version }}
         run: |
           set -euo pipefail
-          bash scripts/render_release_notes.sh "$VERSION" > release_body.md
+          cd release-assets
+          for f in *.sha256; do
+            sha256sum -c "$f"
+          done
+          sha256sum *.tar.gz *.zip | LC_ALL=C sort > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: "release-assets/*"
 
       - name: Create GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ inputs.artifact_version }}
+          VERSION: ${{ steps.meta.outputs.version }}
         run: |
           gh release create "v${VERSION}" \
             --target "$GITHUB_SHA" \

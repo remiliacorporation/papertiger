@@ -109,9 +109,8 @@ This sentence was not.
 
 Notes continue after the sample.
 
-Prebuilt archives are attached for Windows x64, Linux x64, Intel macOS, and Apple Silicon macOS.
-Each archive holds one `papertiger` skill directory: extract it into your agent skills directory (for example `~/.agents/skills` or `~/.claude/skills`); the executables live in its `bin`.
-Verify the adjacent SHA-256 asset before extraction.
+Prebuilt archives are attached for Windows x64, Linux x64, Linux ARM64, Apple Silicon macOS, and Intel macOS.
+Verify `SHA256SUMS.txt` (or the adjacent `.sha256` file) before extraction, then unpack the archive and run `papertiger/bin/papertiger install`—or place the extracted `papertiger/` directory directly in your agent skills directory (such as `~/.agents/skills` or `~/.claude/skills`).
 EOF
 diff -u "$fixture/expected.md" "$fixture/actual.md"
 if notes_error="$(bash scripts/render_release_notes.sh \

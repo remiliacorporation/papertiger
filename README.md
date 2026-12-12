@@ -71,6 +71,14 @@ Colleagues never see Papertiger markup or internal task IDs in GitHub issues. Ev
 
 ## Installation & Agent Harnesses
 
+### Prebuilt releases
+
+Download the archive for your platform from [GitHub Releases](https://github.com/remiliacorporation/papertiger/releases) (`windows-x86_64`, `linux-x86_64`, `linux-arm64`, `macos-arm64`, or `macos-x86_64`), verify its checksum against `SHA256SUMS.txt` (or the adjacent `.sha256` file), unpack it, and run:
+
+```bash
+./papertiger/bin/papertiger install
+```
+
 ### Build and install from source
 
 Requires Rust `1.95` or newer (pinned in `rust-toolchain.toml`):
