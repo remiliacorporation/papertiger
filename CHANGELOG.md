@@ -6,6 +6,8 @@ All notable user-visible changes are documented here. Papertiger follows
 
 ## [Unreleased]
 
+- Added `swoop` for read-only PR inventory, collision candidates, exact-head checks and landed work awaiting evidence.
+
 - Added REST issue discovery and graph observation, with explicit digest-confirmed local intake. Unknown dependencies and unverified closures hold work rather than silently releasing it.
 
 - GitHub observations retain raw revisions. Plain Markdown must round-trip exactly; Redtape instructions are read as untrusted data, never executed or rewritten.

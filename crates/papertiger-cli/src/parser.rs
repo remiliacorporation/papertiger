@@ -285,6 +285,7 @@ pub fn parse_args(raw: &[String]) -> PtResult<ParsedCli> {
         "reference" | "ref" => parse_reference(&mut cur)?,
         "evidence" => parse_evidence(&mut cur)?,
         "share" => parse_share(&mut cur)?,
+        "swoop" => parse_swoop(&mut cur)?,
         "intake" => parse_intake(&mut cur)?,
         "sync" => parse_sync(&mut cur)?,
         "conflicts" => parse_conflicts(&mut cur)?,
@@ -1870,4 +1871,24 @@ fn parse_intake(cur: &mut Cursor<'_>) -> PtResult<CliAction> {
     }
     req.validate()?;
     Ok(CliAction::Ops(Command::Intake(Box::new(req))))
+}
+
+fn parse_swoop(cur: &mut Cursor<'_>) -> PtResult<CliAction> {
+    let mut req = papertiger_ops::SwoopRequest::default();
+    while let Some(tok) = cur.next() {
+        let (f, v) = split_flag(tok);
+        match f {
+            "--repo" if req.repo.is_empty() => req.repo = strict_val(f, v, cur)?.into(),
+            "--since" if req.since.is_none() => req.since = Some(strict_val(f, v, cur)?.into()),
+            "--required" => req.required.push(strict_val(f, v, cur)?.into()),
+            "--snapshot" if req.snapshot.is_none() => {
+                req.snapshot = Some(serde_json::from_str(&read_text_source(strict_val(
+                    f, v, cur,
+                )?)?)?)
+            }
+            _ => return Err(PtError::invalid("unexpected or repeated swoop argument")),
+        }
+    }
+    req.validate()?;
+    Ok(CliAction::Ops(Command::Swoop(Box::new(req))))
 }

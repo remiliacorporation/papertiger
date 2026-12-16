@@ -58,6 +58,9 @@ struct MockGitHub {
     state: Mutex<MockState>,
 }
 impl GitHubTransport for MockGitHub {
+    fn pull_reads(&self) -> PtResult<&dyn crate::pulls::PullReads> {
+        Err(PtError::external("fixture has no pull inventory"))
+    }
     fn repository(&self, repo: &str) -> PtResult<RepoInfo> {
         let st = self.state.lock().unwrap();
         let key = st
@@ -283,6 +286,13 @@ fn hostile_zero_lock_in_multiplayer_acceptance_suite() {
         // External PR + Maya acceptance edit on issue #2
         let i2 = st.issues.get_mut(&(1, 2)).unwrap();
         i2.linked_prs = Coverage::Complete(vec![ObservedPr {
+            repository: Some("org/repo".into()),
+            id: Some(400),
+            base_ref: Some("main".into()),
+            base_oid: Some("a".repeat(40)),
+            merge_oid: None,
+            review_state: None,
+            coverage: Some("complete".into()),
             detail_confirmed: true,
             merged_at: None,
             number: 105,
@@ -681,7 +691,7 @@ fn rest_keeps_more_than_twenty_labels_assignees_and_timeline_sources() {
         let mut pr = rest_issue("org/repo", n, 200 + n);
         pr["pull_request"] = json!({});
         events.push(json!({"event":"cross-referenced","source":{"issue":pr}}));
-        runner.set(&format!("repos/org/repo/pulls/{n}"),json!({"id":400+n,"number":n,"base":{"repo":{"id":7,"full_name":"org/repo"}},"head":{"sha":"b".repeat(40)},"html_url":format!("https://github.com/org/repo/pull/{n}"),"state":"open","merged_at":null,"draft":false,"user":{"login":"worker"}}));
+        runner.set(&format!("repos/org/repo/pulls/{n}"),json!({"id":400+n,"number":n,"base":{"ref":"main","sha":"a".repeat(40),"repo":{"id":7,"full_name":"org/repo"}},"head":{"sha":"b".repeat(40)},"html_url":format!("https://github.com/org/repo/pull/{n}"),"state":"open","merged_at":null,"draft":false,"user":{"login":"worker"}}));
     }
     events.push(json!({"event":"connected"}));
     runner.set("repos/org/repo/issues/1", root);
@@ -872,4 +882,218 @@ fn intake_scan_is_observe_only_attach_and_create_are_identity_idempotent() {
     assert!(store.audit(true).unwrap().ok);
     drop(store);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+use crate::{
+    SwoopRequest,
+    pulls::{PullReads, Requirement, Verdict, evaluate},
+    swoop,
+};
+fn swoop_request() -> SwoopRequest {
+    SwoopRequest {
+        repo: "org/repo".into(),
+        since: Some("2026-01-01T00:00:00Z".into()),
+        ..Default::default()
+    }
+}
+fn pull_json(n: i64) -> Value {
+    json!({"id":n+500,"number":n,"html_url":format!("https://github.com/org/repo/pull/{n}"),"title":"Document setup","body":"Refs #348","user":{"login":format!("worker{n}")},"draft":true,"state":"open","merged":false,"merged_at":null,"updated_at":"2026-02-01T00:00:00Z","changed_files":1,
+        "base":{"repo":{"id":7,"full_name":"org/repo"},"ref":"release/v1","sha":"a".repeat(40)},
+        "head":{"repo":{"id":7,"full_name":"org/repo"},"ref":format!("feature/{n}"),"sha":format!("{n:040x}")}})
+}
+fn run_json(oid: &str) -> Value {
+    json!({"id":100,"name":"test","app":{"id":42},"head_sha":oid,"status":"completed","conclusion":"success","run_attempt":1,"started_at":"2026-02-01T00:00:00Z","details_url":"https://github.com/org/repo/actions/runs/10"})
+}
+fn pull_runner(pulls: &[Value]) -> Recording {
+    let mut r = Recording::default();
+    r.repo("org/repo", 7);
+    let mut issue = rest_issue("org/repo", 348, 6991062935);
+    issue["body"] = json!("## Outcome\n\nDocument setup\n");
+    r.set(
+        "repos/org/repo/issues?state=open&per_page=100",
+        json!([[issue]]),
+    );
+    r.set("repos/org/repo/issues/348", issue);
+    for suffix in ["sub_issues", "dependencies/blocked_by", "timeline"] {
+        r.set(
+            &format!("repos/org/repo/issues/348/{suffix}?per_page=100"),
+            json!([[]]),
+        );
+    }
+    let (open, closed): (Vec<_>, Vec<_>) = pulls.iter().partition(|p| p["state"] == "open");
+    r.set(
+        "repos/org/repo/pulls?state=open&per_page=100",
+        json!([open]),
+    );
+    r.set(
+        "repos/org/repo/pulls?state=closed&sort=updated&direction=desc&per_page=100",
+        json!([closed]),
+    );
+    for p in pulls {
+        let n = &p["number"];
+        let oid = p["head"]["sha"].as_str().unwrap();
+        r.set(&format!("repos/org/repo/pulls/{n}"), p.clone());
+        r.set(
+            &format!("repos/org/repo/pulls/{n}/files?per_page=100"),
+            json!([[{"filename":format!("file{n}.rs"),"status":"added"}]]),
+        );
+        r.set(&format!("repos/org/repo/pulls/{n}/reviews?per_page=100"),json!([[{"id":50,"user":{"login":"reviewer"},"state":"APPROVED","commit_id":"b".repeat(40)}]]));
+        r.set(
+            &format!("repos/org/repo/commits/{oid}/status?per_page=100"),
+            json!([{"sha":oid,"total_count":0,"statuses":[]}]),
+        );
+        r.set(
+            &format!("repos/org/repo/commits/{oid}/check-runs?filter=all&per_page=100"),
+            json!([{"total_count":1,"check_runs":[run_json(oid)]}]),
+        );
+    }
+    r.set(
+        "repos/org/repo/branches/release%2Fv1/protection/required_status_checks",
+        json!({"contexts":["test"],"checks":[{"context":"test","app_id":42}]}),
+    );
+    r.set(
+        "repos/org/repo/rules/branches/release%2Fv1?per_page=100",
+        json!([[]]),
+    );
+    r
+}
+#[test]
+fn swoop_landed_357_open_348_prioritizes_missing_receipt() {
+    let mut landed = pull_json(357);
+    landed["merged"] = json!(true);
+    landed["state"] = json!("closed");
+    landed["draft"] = json!(false);
+    landed["merged_at"] = json!("2025-12-01T00:00:00Z");
+    landed["merge_commit_sha"] = json!("c".repeat(40));
+    let gh = GhCliTransport::new(pull_runner(&[pull_json(12), landed]));
+    let report = swoop(&gh, &swoop_request()).unwrap();
+    let m = &report.members[0];
+    assert_eq!(m.detail.pull.number, 357);
+    assert_eq!(m.state, "landed_awaiting_receipt");
+    assert_eq!(m.receipt, "unknown");
+    assert!(m.next_action.contains("receipt"));
+    assert_eq!(m.detail.merge_oid, Some("c".repeat(40)));
+    assert_eq!(report.requests, gh.runner.calls.lock().unwrap().len());
+}
+#[test]
+fn swoop_two_green_substitutable_drafts_never_selects() {
+    let gh = GhCliTransport::new(pull_runner(&[pull_json(1), pull_json(2)]));
+    let report = swoop(&gh, &swoop_request()).unwrap();
+    assert!(report.members.iter().all(|m| m.state == "draft"
+        && m.checks.verdict == Verdict::Passed
+        && m.reviews.is_empty()
+        && m.next_action.contains("compare")));
+    assert!(
+        report
+            .clusters
+            .iter()
+            .any(|c| c.candidate_supersession && c.members == [1, 2])
+    );
+}
+#[test]
+fn swoop_rename_previous_name_and_shared_manifest_cluster() {
+    let mut r = pull_runner(&[pull_json(1), pull_json(2)]);
+    r.set(
+        "repos/org/repo/pulls/1/files?per_page=100",
+        json!([[{"filename":"new.toml","previous_filename":"Cargo.toml","status":"renamed"}]]),
+    );
+    r.set(
+        "repos/org/repo/pulls/2/files?per_page=100",
+        json!([[{"filename":"Cargo.toml","status":"modified"}]]),
+    );
+    let report = swoop(&GhCliTransport::new(r), &swoop_request()).unwrap();
+    assert!(report.clusters[0].paths.contains("Cargo.toml"));
+    assert!(report.clusters[0].why.contains("shared interface"));
+}
+#[test]
+fn swoop_disjoint_same_outcome_and_stacked_heads_are_not_independent() {
+    let mut p = pull_json(2);
+    p["body"] = json!("");
+    p["base"]["ref"] = json!("feature/1");
+    let report = swoop(
+        &GhCliTransport::new(pull_runner(&[pull_json(1), p])),
+        &swoop_request(),
+    )
+    .unwrap();
+    assert!(report.clusters[0].why.contains("stack: feature/1"));
+    assert!(report.clusters[0].candidate_supersession);
+}
+#[test]
+fn swoop_moved_head_base_truncated_files_and_forbidden_page_are_unknown() {
+    let mut r = pull_runner(&[pull_json(1), pull_json(2), pull_json(3)]);
+    let mut moved = pull_json(1);
+    moved["base"]["sha"] = json!("b".repeat(40));
+    r.set("repos/org/repo/pulls/1", moved);
+    r.set("repos/org/repo/pulls/2/files?per_page=100", json!([[]]));
+    r.replies
+        .remove("repos/org/repo/pulls/3/files?per_page=100");
+    let report = swoop(&GhCliTransport::new(r), &swoop_request()).unwrap();
+    assert!(report.members.iter().all(|m| m.overlap_unknown));
+    assert!(report.snapshots.iter().all(|s| !s.complete));
+}
+#[test]
+fn swoop_wrong_sha_app_missing_context_and_pending_rerun_never_green() {
+    let mut gh = GhCliTransport::new(pull_runner(&[pull_json(1)]));
+    let oid = format!("{:040x}", 1);
+    let repo = "org/repo";
+    let check = |gh: &GhCliTransport<Recording>, extra: &[Requirement]| {
+        evaluate(
+            &oid,
+            gh.checks(repo, &oid),
+            gh.requirements(repo, "release/v1"),
+            extra,
+        )
+        .verdict
+    };
+    assert_eq!(check(&gh, &[]), Verdict::Passed);
+    assert_eq!(
+        check(&gh, &[Requirement::parse("other@42").unwrap()]),
+        Verdict::Unknown
+    );
+    let path = format!("repos/org/repo/commits/{oid}/check-runs?filter=all&per_page=100");
+    for (field, val) in [
+        ("head_sha", json!("e".repeat(40))),
+        ("app", json!({"id":41})),
+        ("conclusion", json!("skipped")),
+    ] {
+        let mut run = run_json(&oid);
+        run[field] = val;
+        gh.runner
+            .set(&path, json!([{"total_count":1,"check_runs":[run]}]));
+        assert_eq!(check(&gh, &[]), Verdict::Unknown);
+    }
+    let mut rerun = run_json(&oid);
+    rerun["id"] = json!(101);
+    rerun["run_attempt"] = json!(2);
+    rerun["status"] = json!("queued");
+    rerun["conclusion"] = Value::Null;
+    gh.runner.set(&path,json!([{"total_count":2,"check_runs":[run_json(&oid)]},{"total_count":2,"check_runs":[rerun]}]));
+    assert_eq!(check(&gh, &[]), Verdict::Pending);
+    gh.runner.set(
+        &path,
+        json!([{"total_count":2,"check_runs":[run_json(&oid)]}]),
+    );
+    assert_eq!(check(&gh, &[]), Verdict::Unknown);
+}
+#[test]
+fn swoop_cache_reuses_only_exact_complete_pairs_and_refreshes_checks() {
+    let mut gh = GhCliTransport::new(pull_runner(&[pull_json(1)]));
+    let mut req = swoop_request();
+    let report = swoop(&gh, &req).unwrap();
+    req.snapshot = Some(serde_json::to_value(report).unwrap());
+    gh.runner.calls.lock().unwrap().clear();
+    let cached = swoop(&gh, &req).unwrap();
+    assert!(cached.snapshots[0].advisory);
+    {
+        let calls = gh.runner.calls.lock().unwrap();
+        assert!(!calls.iter().any(|s| s.contains("/files")));
+        assert!(calls.iter().any(|s| s.contains("/check-runs")));
+        assert!(calls.iter().any(|s| s.contains("/reviews")));
+    }
+    let mut p = pull_json(1);
+    p["head"]["sha"] = json!("d".repeat(40));
+    gh.runner = pull_runner(&[p]);
+    assert!(!swoop(&gh, &req).unwrap().snapshots[0].advisory);
+    req.snapshot.as_mut().unwrap()["snapshots"][0]["files"][0]["filename"] = json!("edited");
+    assert!(swoop(&gh, &req).is_err());
 }

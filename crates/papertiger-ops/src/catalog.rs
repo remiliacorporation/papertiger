@@ -253,6 +253,15 @@ pub const VERBS: &[VerbSpec] = &[
     },
     // Multiplayer & Portable Contracts
     VerbSpec {
+        name: "swoop",
+        aliases: &[],
+        group: "multiplayer",
+        read_only: true,
+        summary: "Scan all open PR bases and recent merges online (GET only). Compare competing drafts and report missing evidence.",
+        usage: "papertiger swoop --repo OWNER/REPO [--since RFC3339] [--required CONTEXT[@APP_ID]]... [--snapshot FILE|-]",
+        example: "papertiger swoop --repo OWNER/REPO --json",
+    },
+    VerbSpec {
         name: "intake",
         aliases: &[],
         group: "multiplayer",

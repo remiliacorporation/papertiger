@@ -1,0 +1,678 @@
+//! Read-only PR triage. A good check is not a trusted settlement receipt.
+use crate::{
+    GitHubTransport, RepoInfo,
+    intake::{IssueGraph, ScanBudget, traverse},
+    pulls::{ChangedFile, CheckReport, PullDetail, Requirement, Review, evaluate},
+};
+use papertiger_core::{
+    IssueState, PtError, PtResult, RepoSlug, format_rfc3339_utc_millis, now_rfc3339,
+    now_unix_millis, parse_issue_body, parse_rfc3339, sha256_hex,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Default, Debug, Clone)]
+pub struct SwoopRequest {
+    pub repo: String,
+    pub since: Option<String>,
+    pub required: Vec<String>,
+    pub snapshot: Option<serde_json::Value>,
+}
+impl SwoopRequest {
+    pub fn validate(&self) -> PtResult<()> {
+        RepoSlug::parse(&self.repo)?;
+        if let Some(s) = &self.since {
+            parse_rfc3339(s)?;
+        }
+        for r in &self.required {
+            Requirement::parse(r)?;
+        }
+        if let Some(snapshot) = &self.snapshot {
+            cache(snapshot)?;
+        }
+        Ok(())
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PullSnapshot {
+    pub repo_id: i64,
+    pub number: i64,
+    pub base_sha: String,
+    pub head_sha: String,
+    pub files: Vec<ChangedFile>,
+    pub observed_at: String,
+    pub complete: bool,
+    pub advisory: bool,
+    pub digest: String,
+}
+impl PullSnapshot {
+    fn digest(&self) -> PtResult<String> {
+        Ok(sha256_hex(&serde_json::to_vec(&(
+            "swoop.files.v1",
+            self.repo_id,
+            self.number,
+            &self.base_sha,
+            &self.head_sha,
+            &self.files,
+            &self.observed_at,
+        ))?))
+    }
+    fn matches(&self, id: i64, p: &PullDetail) -> bool {
+        self.complete
+            && self.repo_id == id
+            && self.number == p.pull.number
+            && self.base_sha == p.pull.base.sha
+            && self.head_sha == p.pull.head.sha
+            && self.files.len() == p.changed_files
+    }
+}
+#[derive(Debug, Clone, Serialize)]
+pub struct CandidateOwner {
+    pub login: String,
+    pub source: String,
+}
+#[derive(Debug, Clone, Serialize)]
+pub struct Member {
+    pub detail: PullDetail,
+    pub owners: Vec<CandidateOwner>,
+    pub state: String,
+    pub links: BTreeMap<String, String>,
+    pub blockers: BTreeSet<String>,
+    pub declared_scope: BTreeSet<String>,
+    pub outcomes: BTreeSet<String>,
+    pub checks: CheckReport,
+    pub reviews: Vec<Review>,
+    pub gaps: Vec<String>,
+    pub overlap_unknown: bool,
+    pub next_action: String,
+    pub oldest_dependency: Option<String>,
+    pub receipt: String,
+    pub run_age_seconds: Option<i64>,
+}
+#[derive(Debug, Clone, Serialize)]
+pub struct Cluster {
+    pub members: Vec<i64>,
+    pub why: BTreeSet<String>,
+    pub paths: BTreeSet<String>,
+    pub candidate_supersession: bool,
+}
+#[derive(Debug, Clone, Serialize)]
+pub struct SwoopReport {
+    pub schema: String,
+    pub repository: RepoInfo,
+    pub started_at: String,
+    pub ended_at: String,
+    pub since: String,
+    pub requests: usize,
+    pub members: Vec<Member>,
+    pub clusters: Vec<Cluster>,
+    pub snapshots: Vec<PullSnapshot>,
+    pub gaps: Vec<String>,
+    pub graph: IssueGraph,
+}
+fn cache(snapshot: &serde_json::Value) -> PtResult<BTreeMap<i64, PullSnapshot>> {
+    let bad = || PtError::invalid("expected an intact swoop.v1 JSON report");
+    let data = if snapshot["kind"] == "swoop" {
+        &snapshot["data"]
+    } else {
+        snapshot
+    };
+    if data["schema"] != "swoop.v1" {
+        return Err(bad());
+    }
+    let id = data["repository"]["key"]["id"].as_i64().ok_or_else(bad)?;
+    let mut found = BTreeMap::new();
+    for value in data["snapshots"].as_array().ok_or_else(bad)? {
+        let entry: PullSnapshot = serde_json::from_value(value.clone()).map_err(|_| bad())?;
+        if !entry.complete {
+            continue;
+        }
+        parse_rfc3339(&entry.observed_at)?;
+        if id != entry.repo_id
+            || entry.digest != entry.digest()?
+            || found.insert(entry.number, entry).is_some()
+        {
+            return Err(bad());
+        }
+    }
+    Ok(found)
+}
+fn links(repo: &str, body: &str) -> BTreeSet<String> {
+    let mut found = BTreeSet::new();
+    for line in body.lines() {
+        let Some(reference) = line
+            .strip_prefix("Task: ")
+            .or_else(|| line.strip_prefix("Refs "))
+            .or_else(|| line.strip_prefix("Refs: "))
+        else {
+            continue;
+        };
+        let locator = if reference.starts_with('#') {
+            format!("{repo}{reference}")
+        } else if let Some((slug, n)) = reference
+            .strip_prefix("https://github.com/")
+            .and_then(|s| s.split_once("/issues/"))
+        {
+            format!("{slug}#{n}")
+        } else {
+            reference.into()
+        };
+        if let Ok((slug, n)) = RepoSlug::issue(&locator) {
+            found.insert(format!("{}#{n}", slug.as_str().to_ascii_lowercase()));
+        }
+    }
+    found
+}
+fn normalized(value: &str) -> String {
+    value
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+/// Group by shared paths, issue identity, outcome, stacks and known dependencies. Clusters are
+/// evidence for comparison, never a choice of implementation or permission to close a head.
+fn clusters(members: &[Member], snapshots: &[PullSnapshot]) -> Vec<Cluster> {
+    let mut index = BTreeMap::<(String, String), BTreeSet<i64>>::new();
+    let mut paths = BTreeMap::<String, BTreeSet<i64>>::new();
+    let mut prefixes = Vec::new();
+    let mut heads = BTreeMap::<(i64, String), Vec<i64>>::new();
+    for m in members {
+        let p = &m.detail.pull;
+        if let Some(repo) = &p.head.repo {
+            heads
+                .entry((repo.id, p.head.name.clone()))
+                .or_default()
+                .push(p.number);
+        }
+    }
+    for snap in snapshots {
+        for file in &snap.files {
+            for path in std::iter::once(&file.filename).chain(file.previous_filename.iter()) {
+                paths.entry(path.clone()).or_default().insert(snap.number);
+            }
+        }
+    }
+    for m in members {
+        let p = &m.detail.pull;
+        let n = p.number;
+        for path in &m.declared_scope {
+            if path.ends_with('/') {
+                prefixes.push((path, n));
+            }
+            paths.entry(path.clone()).or_default().insert(n);
+        }
+        for issue in m.links.keys() {
+            index
+                .entry(("issue".into(), issue.clone()))
+                .or_default()
+                .insert(n);
+        }
+        for outcome in &m.outcomes {
+            index
+                .entry(("outcome".into(), outcome.clone()))
+                .or_default()
+                .insert(n);
+        }
+        if let Some(repo) = &p.base.repo
+            && let Some(upstream) = heads.get(&(repo.id, p.base.name.clone()))
+        {
+            let set = index
+                .entry(("stack".into(), p.base.name.clone()))
+                .or_default();
+            set.insert(n);
+            set.extend(upstream);
+        }
+    }
+    for (prefix, n) in prefixes {
+        for (path, ids) in paths.range_mut(prefix.clone()..) {
+            if !path.starts_with(prefix) {
+                break;
+            }
+            ids.insert(n);
+        }
+    }
+    for (path, ids) in paths {
+        let leaf = path.rsplit('/').next().unwrap_or(&path);
+        let kind = if matches!(
+            leaf,
+            "Cargo.toml"
+                | "Cargo.lock"
+                | "package.json"
+                | "go.mod"
+                | "pyproject.toml"
+                | "lib.rs"
+                | "index.ts"
+        ) || leaf.ends_with(".proto")
+        {
+            "shared interface"
+        } else {
+            "path"
+        };
+        index.insert((kind.into(), path), ids);
+    }
+    for m in members {
+        for dependency in &m.blockers {
+            if let Some(mut linked) = index.get(&("issue".into(), dependency.clone())).cloned() {
+                linked.insert(m.detail.pull.number);
+                index
+                    .entry(("dependency".into(), dependency.clone()))
+                    .or_default()
+                    .extend(linked);
+            }
+        }
+    }
+    let mut groups = BTreeMap::<Vec<i64>, Cluster>::new();
+    for ((kind, value), ids) in index {
+        if ids.len() < 2 {
+            continue;
+        }
+        let key: Vec<i64> = ids.into_iter().collect();
+        let cluster = groups.entry(key.clone()).or_insert_with(|| Cluster {
+            members: key,
+            why: BTreeSet::new(),
+            paths: BTreeSet::new(),
+            candidate_supersession: false,
+        });
+        if kind == "path" || kind == "shared interface" {
+            cluster.paths.insert(value);
+            cluster.why.insert(kind);
+        } else {
+            cluster.candidate_supersession |= kind == "issue" || kind == "outcome";
+            cluster.why.insert(format!("{kind}: {value}"));
+        }
+    }
+    groups.into_values().collect()
+}
+
+pub fn swoop(gh: &dyn GitHubTransport, req: &SwoopRequest) -> PtResult<SwoopReport> {
+    req.validate()?;
+    let started_at = now_rfc3339();
+    let since = req
+        .since
+        .clone()
+        .unwrap_or_else(|| format_rfc3339_utc_millis(now_unix_millis() - 7 * 86400000));
+    let cutoff = parse_rfc3339(&since)?;
+    let extra = req
+        .required
+        .iter()
+        .map(|s| Requirement::parse(s))
+        .collect::<PtResult<Vec<_>>>()?;
+    let prior = req
+        .snapshot
+        .as_ref()
+        .map(cache)
+        .transpose()?
+        .unwrap_or_default();
+    let reads = gh.pull_reads()?;
+    let start_count = reads.request_count();
+    let repository = gh.repository(&req.repo)?;
+    let repo = &repository.key.full_name;
+    let open = reads.list_pulls(repo, "open")?;
+    let mut gaps = Vec::new();
+    let closed = match reads.list_pulls(repo, "closed") {
+        Ok(v) => v,
+        Err(_) => {
+            gaps.push("closed PR inventory incomplete".into());
+            Vec::new()
+        }
+    };
+    let mut roots = match gh.list_issues(repo, "open") {
+        Ok(v) => v,
+        Err(_) => {
+            gaps.push("open issue inventory unavailable".into());
+            Vec::new()
+        }
+    };
+    let mut issue_cache = BTreeMap::new();
+    let mut known = BTreeSet::new();
+    for p in open.iter().chain(&closed) {
+        if p.state == IssueState::Closed && p.merged_at.is_none() {
+            continue;
+        }
+        for link in links(repo, &p.body) {
+            if !known.insert(link.clone()) {
+                continue;
+            }
+            let (slug, n) = RepoSlug::issue(&link)?;
+            match gh.fetch_issue(slug.as_str(), n) {
+                Ok(issue) => {
+                    roots.push(issue.key.clone());
+                    issue_cache.insert(issue.key.id, issue);
+                }
+                Err(_) => gaps.push(format!("candidate link inaccessible: {link}")),
+            }
+        }
+    }
+    let mut graph = IssueGraph::default();
+    let mut seen = BTreeSet::new();
+    for key in roots {
+        if !seen.insert(key.id) {
+            continue;
+        }
+        if seen.len() > 128 {
+            graph.frontier.insert(key.id, key);
+            continue;
+        }
+        match traverse(
+            gh,
+            std::slice::from_ref(&key),
+            ScanBudget::default(),
+            &mut issue_cache,
+        ) {
+            Ok(part) => {
+                graph.nodes.extend(part.nodes);
+                graph.frontier.extend(part.frontier);
+                graph.dependency_cycles.extend(part.dependency_cycles);
+                graph.hierarchy_cycles.extend(part.hierarchy_cycles);
+            }
+            Err(_) => {
+                graph.frontier.insert(key.id, key);
+            }
+        }
+    }
+    if !graph.frontier.is_empty() {
+        gaps.push("issue traversal incomplete; inspect frontier".into());
+    }
+    let mut confirmed = BTreeMap::<i64, BTreeSet<String>>::new();
+    let mut observations = BTreeMap::new();
+    for issue in issue_cache.values() {
+        let locator = format!(
+            "{}#{}",
+            issue.key.repository.full_name.to_ascii_lowercase(),
+            issue.key.number
+        );
+        if let Some(prs) = issue.linked_prs.data() {
+            for pr in prs {
+                if pr.url == format!("https://github.com/{repo}/pull/{}", pr.number) {
+                    confirmed
+                        .entry(pr.number)
+                        .or_default()
+                        .insert(locator.clone());
+                }
+            }
+        }
+        observations.insert(locator, issue);
+    }
+    let mut members = Vec::new();
+    let mut snapshots = Vec::new();
+    let mut visited = BTreeSet::new();
+    for summary in open.iter().chain(&closed) {
+        let n = summary.number;
+        let candidates = links(repo, &summary.body);
+        if summary.state == IssueState::Closed
+            && (summary.merged_at.is_none()
+                || (summary
+                    .merged_at
+                    .as_ref()
+                    .is_some_and(|t| parse_rfc3339(t).is_ok_and(|at| at < cutoff))
+                    && candidates.is_empty()
+                    && !confirmed.contains_key(&n)))
+        {
+            continue;
+        }
+        if !visited.insert(n) {
+            gaps.push(format!("PR #{n} moved between inventories"));
+            continue;
+        }
+        let detail = match reads.fetch_pull(repo, n) {
+            Ok(d) => d,
+            Err(_) => {
+                gaps.push(format!("PR #{n} detail unavailable; overlap unknown"));
+                continue;
+            }
+        };
+        let p = &detail.pull;
+        let mut local = Vec::new();
+        let mut linked: BTreeMap<_, _> = links(repo, &p.body)
+            .into_iter()
+            .map(|s| (s, "candidate".to_owned()))
+            .collect();
+        if let Some(set) = confirmed.get(&n) {
+            for locator in set {
+                linked.insert(locator.clone(), "timeline".into());
+            }
+        }
+        let mut owners = vec![CandidateOwner {
+            login: p.author.clone(),
+            source: "PR author".into(),
+        }];
+        let mut blockers = BTreeSet::new();
+        let mut scope = BTreeSet::new();
+        let mut outcomes = BTreeSet::new();
+        let mut oldest = None;
+        let mut linked_open = false;
+        for locator in linked.keys() {
+            let Some(s) = observations.get(locator) else {
+                local.push(format!("unresolved link {locator}"));
+                continue;
+            };
+            linked_open |= s.state == IssueState::Open;
+            if let Some(people) = s.assignees.data() {
+                owners.extend(people.iter().map(|user| CandidateOwner {
+                    login: user.clone(),
+                    source: format!("assignee {locator}"),
+                }));
+            }
+            if let Some(node) = graph.nodes.get(&s.key.id) {
+                local.extend(node.gaps.clone());
+                for e in node.blockers.iter().chain(&node.children) {
+                    blockers.insert(format!(
+                        "{}#{}",
+                        e.issue.repository.full_name.to_ascii_lowercase(),
+                        e.issue.number
+                    ));
+                    let age = parse_rfc3339(&e.created_at)?;
+                    oldest = Some(oldest.map_or(age, |t| std::cmp::min(t, age)));
+                }
+            } else {
+                local.push("issue graph incomplete".into());
+            }
+            let parsed = parse_issue_body(
+                s.body.as_deref().unwrap_or(""),
+                s.labels.data().map(Vec::as_slice).unwrap_or_default(),
+            );
+            if parsed.structured_complete
+                || matches!(
+                    parsed.analysis.dialect,
+                    papertiger_core::BodyDialect::RedtapeForm
+                        | papertiger_core::BodyDialect::RedtapeHand
+                )
+            {
+                scope.extend(parsed.scope);
+                scope.extend(parsed.analysis.creates);
+                if !parsed.outcome.trim().is_empty() {
+                    outcomes.insert(normalized(&parsed.outcome));
+                }
+            } else {
+                local.push("declared issue scope unknown".into());
+            }
+        }
+        if !p.title.trim().is_empty() {
+            outcomes.insert(normalized(&p.title));
+        }
+        let mut unknown = p.head.repo.is_none() || p != summary;
+        if unknown {
+            local.push("head unavailable or moved since inventory".into());
+        }
+        let mut pair = if let Some(cached) = prior
+            .get(&n)
+            .filter(|s| s.matches(repository.key.id, &detail))
+        {
+            let mut cached = cached.clone();
+            cached.advisory = true;
+            local.push("externally supplied file pair is advisory".into());
+            cached
+        } else {
+            let files = match reads.pull_files(repo, n) {
+                Ok(files) => files,
+                Err(_) => {
+                    unknown = true;
+                    local.push("files unavailable or incomplete".into());
+                    vec![]
+                }
+            };
+            PullSnapshot {
+                repo_id: repository.key.id,
+                number: n,
+                base_sha: p.base.sha.clone(),
+                head_sha: p.head.sha.clone(),
+                files,
+                observed_at: now_rfc3339(),
+                complete: false,
+                advisory: false,
+                digest: String::new(),
+            }
+        };
+        if pair.files.len() != detail.changed_files || detail.changed_files > 3000 {
+            unknown = true;
+            local.push("changed file count mismatch or limit".into());
+        }
+        let reviews = match reads.reviews(repo, n) {
+            Ok(items) => items
+                .into_iter()
+                .filter(|r| r.commit == p.head.sha)
+                .collect(),
+            Err(_) => {
+                local.push("reviews unavailable".into());
+                vec![]
+            }
+        };
+        let mut checks = evaluate(
+            &p.head.sha,
+            reads.checks(repo, &p.head.sha),
+            reads.requirements(repo, &p.base.name),
+            &extra,
+        );
+        if p != summary || !reads.fetch_pull(repo, n).is_ok_and(|after| after == detail) {
+            unknown = true;
+            local.push("refresh moved head or base".into());
+            checks.verdict = crate::pulls::Verdict::Unknown;
+        }
+        pair.complete = !unknown;
+        pair.digest = pair.digest()?;
+        unknown |= pair.advisory
+            || local.iter().any(|g| {
+                g.contains("scope unknown")
+                    || g.contains("unresolved link")
+                    || g.contains("graph incomplete")
+            });
+        snapshots.push(pair);
+        let run_age_seconds = checks
+            .evidence
+            .runs
+            .iter()
+            .filter_map(|r| r.at.as_deref())
+            .map(parse_rfc3339)
+            .collect::<PtResult<Vec<_>>>()?
+            .into_iter()
+            .max()
+            .map(|t| (now_unix_millis() - t.unix_millis) / 1000);
+        local.extend(checks.gaps.clone());
+        let state = if p.merged_at.is_some() && linked_open {
+            "landed_awaiting_receipt"
+        } else if p.merged_at.is_some() {
+            "merged"
+        } else if p.state == IssueState::Closed {
+            "closed"
+        } else if p.draft {
+            "draft"
+        } else {
+            "open"
+        };
+        let receipt = "unknown".to_string();
+        if p.merged_at.is_some() {
+            local.push("no trusted exact pushed-SHA receipt".into());
+        }
+        members.push(Member {
+            detail,
+            owners,
+            state: state.into(),
+            links: linked,
+            blockers,
+            declared_scope: scope,
+            outcomes,
+            checks,
+            reviews,
+            gaps: local,
+            overlap_unknown: unknown,
+            next_action: String::new(),
+            oldest_dependency: oldest.map(|t| t.to_canonical_utc_millis()),
+            receipt,
+            run_age_seconds,
+        });
+    }
+    let moved = !reads
+        .list_pulls(repo, "open")
+        .is_ok_and(|after| open == after);
+    if moved {
+        gaps.push("open inventory moved or could not be rechecked".into());
+        for s in &mut snapshots {
+            s.complete = false;
+        }
+    }
+    let clusters = clusters(&members, &snapshots);
+    let collisions: BTreeSet<_> = clusters
+        .iter()
+        .flat_map(|c| c.members.iter().copied())
+        .collect();
+    for m in &mut members {
+        m.overlap_unknown |= moved || !gaps.is_empty();
+        if moved {
+            m.checks.verdict = crate::pulls::Verdict::Unknown;
+        }
+
+        m.next_action = if m.state == "landed_awaiting_receipt" {
+            "verify exact pushed-SHA receipt"
+        } else if moved || m.gaps.iter().any(|g| g.contains("moved")) {
+            "refresh moved head"
+        } else if m.overlap_unknown {
+            "investigate missing access or scope"
+        } else if collisions.contains(&m.detail.pull.number) {
+            "compare implementations and credit contributors"
+        } else if !m.blockers.is_empty() {
+            "verify prerequisites"
+        } else if m.checks.verdict != crate::pulls::Verdict::Passed {
+            "investigate checks"
+        } else if !m.gaps.is_empty() {
+            "investigate evidence gaps"
+        } else {
+            "review changes"
+        }
+        .into();
+    }
+    members.sort_by_key(|m| {
+        let n = m.detail.pull.number;
+        let rank = if m.state == "landed_awaiting_receipt" {
+            0
+        } else if m.overlap_unknown
+            || !m.blockers.is_empty()
+            || m.checks.verdict != crate::pulls::Verdict::Passed
+            || !m.gaps.is_empty()
+            || collisions.contains(&n)
+        {
+            1
+        } else {
+            2
+        };
+        (
+            rank,
+            m.oldest_dependency.clone().unwrap_or_else(|| "~".into()),
+            n,
+        )
+    });
+    Ok(SwoopReport {
+        schema: "swoop.v1".into(),
+        repository,
+        started_at,
+        ended_at: now_rfc3339(),
+        since,
+        requests: reads.request_count() - start_count,
+        members,
+        clusters,
+        snapshots,
+        gaps,
+        graph,
+    })
+}

@@ -169,6 +169,20 @@ pub struct WorkObservation {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObservedPr {
     #[serde(default)]
+    pub repository: Option<String>,
+    #[serde(default)]
+    pub id: Option<i64>,
+    #[serde(default)]
+    pub base_ref: Option<String>,
+    #[serde(default)]
+    pub base_oid: Option<String>,
+    #[serde(default)]
+    pub merge_oid: Option<String>,
+    #[serde(default)]
+    pub review_state: Option<String>,
+    #[serde(default)]
+    pub coverage: Option<String>,
+    #[serde(default)]
     pub detail_confirmed: bool,
     #[serde(default)]
     pub merged_at: Option<String>,
@@ -494,6 +508,11 @@ pub fn render_public_brief(
 impl ObservedPr {
     pub fn is_reviewable(&self) -> bool {
         self.detail_confirmed
+            && self.coverage.as_deref() == Some("complete")
+            && self.id.is_some_and(|id| id > 0)
+            && self.repository.is_some()
+            && self.head_oid.is_some()
+            && self.base_oid.is_some()
             && self.state.eq_ignore_ascii_case("open")
             && self.merged_at.is_none()
             && !self.is_draft

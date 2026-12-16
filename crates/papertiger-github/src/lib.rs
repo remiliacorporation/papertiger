@@ -12,3 +12,8 @@ pub use sync::{SyncReport, sync_repository};
 pub use transport::{
     GhCliTransport, GhRunner, GitHubTransport, ProcessGh, RemoteIssueSnapshot, RepoInfo,
 };
+
+pub mod pulls;
+
+pub mod swoop;
+pub use swoop::{SwoopReport, SwoopRequest, swoop};

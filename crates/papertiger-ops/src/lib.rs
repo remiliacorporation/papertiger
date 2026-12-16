@@ -17,3 +17,4 @@ pub use papertiger_store::search::SearchQuery;
 pub use session::{SessionOverrides, resolve_session};
 
 pub use papertiger_github::{IntakeReport, IntakeRequest};
+pub use papertiger_github::{SwoopReport, SwoopRequest};

@@ -234,16 +234,17 @@ fn handle_tools_list() -> Value {
             },
             {
                 "name": "pt_sync",
-                "description": "Pull GitHub observations only (default) or list local conflicts. Intake observes issues; confirm a single preview to admit. Local recover revokes approvals; sharing is disabled.",
+                "description": "Pull GitHub observations only (default) or list local conflicts. Swoop scans PRs read-only. Intake observes issues; confirm a single preview to admit. Local recover revokes approvals; sharing is disabled.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "action": { "type": "string", "enum": ["sync", "conflicts","intake"], "default":"sync" },
+                        "action": { "type": "string", "enum": ["sync", "conflicts","intake","swoop"], "default":"sync" },
                         "repo": { "type": "string" }, "recover":{"type":"boolean"},
                         "issue":{"type":"string"},"attach":{"type":"string"},"parent":{"type":"string"},
                         "create":{"type":"boolean"},"plan":{"type":"string"},"kind":{"type":"string"},
                         "scan":{"type":"boolean"},"state":{"type":"string","enum":["open","closed","all"]},
-                        "confirm":{"type":"string"},"adopt_plain":{"type":"boolean"}
+                        "confirm":{"type":"string"},"adopt_plain":{"type":"boolean"},
+                        "since":{"type":"string"},"required":{"type":"array","items":{"type":"string"}},"snapshot":{"type":"object"}
                     },"additionalProperties":false
                 }
             }
@@ -528,6 +529,9 @@ fn sync_command(args: &Value) -> PtResult<Command> {
         state: Option<String>,
         confirm: Option<String>,
         adopt_plain: Option<bool>,
+        since: Option<String>,
+        required: Option<Vec<String>>,
+        snapshot: Option<Value>,
     }
     #[derive(Default, serde::Deserialize)]
     #[serde(rename_all = "snake_case")]
@@ -536,6 +540,7 @@ fn sync_command(args: &Value) -> PtResult<Command> {
         Sync,
         Conflicts,
         Intake,
+        Swoop,
     }
     let bad = || PtError::invalid("invalid or unexpected pt_sync arguments");
     let map = args.as_object().ok_or_else(bad)?;
@@ -561,7 +566,29 @@ fn sync_command(args: &Value) -> PtResult<Command> {
                 Ok(Command::Sync { repo: a.repo })
             }
         }
-        Action::Intake if a.recover.is_none() => {
+        Action::Swoop
+            if map.keys().all(|k| {
+                matches!(
+                    k.as_str(),
+                    "action" | "repo" | "since" | "required" | "snapshot"
+                )
+            }) =>
+        {
+            let req = papertiger_ops::SwoopRequest {
+                repo: a.repo.ok_or_else(bad)?,
+                since: a.since,
+                required: a.required.unwrap_or_default(),
+                snapshot: a.snapshot,
+            };
+            req.validate()?;
+            Ok(Command::Swoop(Box::new(req)))
+        }
+        Action::Intake
+            if a.recover.is_none()
+                && a.since.is_none()
+                && a.required.is_none()
+                && a.snapshot.is_none() =>
+        {
             let req = papertiger_ops::IntakeRequest {
                 repo: a.repo,
                 issue: a.issue,

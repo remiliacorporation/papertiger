@@ -523,6 +523,65 @@ fn render_agent(outcome: &Outcome) -> String {
                 );
             }
         }
+        Outcome::Swoop(report) => {
+            let _ = writeln!(
+                out,
+                "{} since {} | {}..{} | {} GET requests (non-atomic)",
+                report.repository.key.full_name,
+                report.since,
+                report.started_at,
+                report.ended_at,
+                report.requests
+            );
+            for m in &report.members {
+                let p = &m.detail.pull;
+                let _ = writeln!(
+                    out,
+                    "{} {} {:?} by {:?} base={:?} head={} merge={:?} checks={:?} receipt={} overlap_unknown={} -> {}",
+                    p.url,
+                    m.state,
+                    p.title,
+                    p.author,
+                    p.base.name,
+                    p.head.sha,
+                    m.detail.merge_oid,
+                    m.checks.verdict,
+                    m.receipt,
+                    m.overlap_unknown,
+                    m.next_action
+                );
+                for (issue, source) in &m.links {
+                    let _ = writeln!(out, "  {issue} ({source})");
+                }
+                for owner in &m.owners {
+                    let _ = writeln!(
+                        out,
+                        "  owner candidate {:?}: {:?}",
+                        owner.login, owner.source
+                    );
+                }
+                for run in &m.checks.evidence.runs {
+                    let _ = writeln!(
+                        out,
+                        "  {:?} app={:?} {:?} {:?} {:?}",
+                        run.context, run.app_id, run.verdict, run.at, run.url
+                    );
+                }
+                for gap in &m.gaps {
+                    let _ = writeln!(out, "  gap: {gap:?}");
+                }
+            }
+            for c in &report.clusters {
+                let _ = writeln!(
+                    out,
+                    "compare {:?}: {:?} paths={:?} candidate_supersession={}",
+                    c.members, c.why, c.paths, c.candidate_supersession
+                );
+            }
+            for gap in &report.gaps {
+                let _ = writeln!(out, "gap: {gap:?}");
+            }
+        }
         Outcome::Intake(report) => {
             for key in &report.issues {
                 let _ = writeln!(

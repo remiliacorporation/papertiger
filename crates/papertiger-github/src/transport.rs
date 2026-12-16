@@ -5,7 +5,11 @@ use papertiger_core::{
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
-use std::{cell::RefCell, collections::BTreeMap, process::Command};
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
+    process::Command,
+};
 
 pub const GITHUB_BACKEND: &str = "github";
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -30,6 +34,7 @@ pub struct RemoteIssueSnapshot {
     pub blocked_by: Coverage<Vec<IssueEdge>>,
 }
 pub trait GitHubTransport {
+    fn pull_reads(&self) -> PtResult<&dyn crate::pulls::PullReads>;
     fn repository(&self, repo: &str) -> PtResult<RepoInfo>;
     fn list_issues(&self, repo: &str, state: &str) -> PtResult<Vec<IssueKey>>;
     fn fetch_issue(&self, repo: &str, number: i64) -> PtResult<RemoteIssueSnapshot>;
@@ -58,6 +63,7 @@ impl GhRunner for ProcessGh {
 #[derive(Default)]
 pub struct GhCliTransport<R = ProcessGh> {
     pub(crate) runner: R,
+    pub(crate) requests: Cell<usize>,
     cache: RefCell<BTreeMap<String, RepoInfo>>,
 }
 pub(crate) fn malformed() -> PtError {
@@ -93,7 +99,7 @@ pub(crate) fn sha(v: &Value, k: &str) -> PtResult<String> {
     }
     Ok(s.into())
 }
-fn state(v: &Value) -> PtResult<IssueState> {
+pub(crate) fn state(v: &Value) -> PtResult<IssueState> {
     match text(v, "state")? {
         "open" => Ok(IssueState::Open),
         "closed" => Ok(IssueState::Closed),
@@ -150,6 +156,7 @@ impl<R: GhRunner> GhCliTransport<R> {
     pub fn new(runner: R) -> Self {
         Self {
             runner,
+            requests: Cell::new(0),
             cache: RefCell::default(),
         }
     }
@@ -169,6 +176,7 @@ impl<R: GhRunner> GhCliTransport<R> {
         if paged {
             args.extend(["--paginate", "--slurp"]);
         }
+        self.requests.set(self.requests.get() + 1);
         let bytes = self
             .runner
             .run(&args, None)
@@ -197,7 +205,7 @@ impl<R: GhRunner> GhCliTransport<R> {
         }
         Ok(pages.into_iter().flatten().collect())
     }
-    fn cached(&self, slug: &str) -> PtResult<RepoInfo> {
+    pub(crate) fn cached(&self, slug: &str) -> PtResult<RepoInfo> {
         if let Some(info) = self.cache.borrow().get(&slug.to_ascii_lowercase()) {
             return Ok(info.clone());
         }
@@ -244,6 +252,17 @@ impl<R: GhRunner> GhCliTransport<R> {
             parse_rfc3339(t).map_err(|_| malformed())?;
         }
         Ok(ObservedPr {
+            repository: Some(slug.into()),
+            id: Some(positive(&detail, "id")?),
+            base_ref: Some(text(&detail["base"], "ref")?.into()),
+            base_oid: Some(sha(&detail["base"], "sha")?),
+            merge_oid: if merged_at.is_some() {
+                Some(sha(&detail, "merge_commit_sha")?)
+            } else {
+                None
+            },
+            review_state: None,
+            coverage: Some("complete".into()),
             detail_confirmed: true,
             merged_at,
             number,
@@ -300,6 +319,9 @@ impl<R: GhRunner> GhCliTransport<R> {
     }
 }
 impl<R: GhRunner> GitHubTransport for GhCliTransport<R> {
+    fn pull_reads(&self) -> PtResult<&dyn crate::pulls::PullReads> {
+        Ok(self)
+    }
     fn repository(&self, repo: &str) -> PtResult<RepoInfo> {
         RepoSlug::parse(repo)?;
         let v: Value = self.get(&format!("repos/{repo}"))?;

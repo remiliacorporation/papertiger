@@ -250,6 +250,7 @@ pub enum Command {
         dry_run: bool,
     },
     Intake(Box<IntakeRequest>),
+    Swoop(Box<crate::SwoopRequest>),
     Sync {
         repo: Option<String>,
     },
@@ -322,6 +323,7 @@ pub enum Outcome {
     Evidence(Vec<EvidenceJudgment>),
 
     Intake(Box<IntakeReport>),
+    Swoop(Box<crate::SwoopReport>),
     Sync(SyncReport),
     Conflicts(Vec<WorkConflict>),
 
@@ -394,6 +396,9 @@ pub fn execute_github(
     gh: &dyn GitHubTransport,
 ) -> PtResult<Outcome> {
     match cmd {
+        Command::Swoop(req) => Ok(Outcome::Swoop(Box::new(papertiger_github::swoop(
+            gh, &req,
+        )?))),
         Command::Intake(req) => Ok(Outcome::Intake(Box::new(intake(
             gh,
             &ctx.session,
@@ -988,7 +993,7 @@ pub fn execute(ctx: &AppContext, cmd: Command) -> PtResult<Outcome> {
                 },
             )?))
         }
-        Command::Sync { .. } | Command::Intake(_) => {
+        Command::Sync { .. } | Command::Intake(_) | Command::Swoop(_) => {
             execute_github(ctx, cmd, &GhCliTransport::<ProcessGh>::default())
         }
         Command::Import { path } => {
