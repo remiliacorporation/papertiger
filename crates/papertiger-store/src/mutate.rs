@@ -904,6 +904,7 @@ impl Store {
             )));
         }
 
+        require_no_work_holds(&tx, cur.task_id)?;
         // Check active non-expired claim held by a different session
         let (existing_claim, existing_exp, mut claim_epoch): (Option<String>, Option<String>, i64) = tx
             .prepare_cached("SELECT claim_session, claim_expires_at, claim_epoch FROM task_summary WHERE task_id=?1")
@@ -1281,9 +1282,10 @@ impl Store {
                 "cannot finish {}: {blocking_conflicts} unresolved proof-invalidating remote conflict(s)",
                 cur.handle()
             ))
-            .with_hint("inspect with `papertiger conflicts` and resolve with `papertiger resolve <conflict-id>`"));
+            .with_hint("inspect with `papertiger conflicts`"));
         }
 
+        require_no_work_holds(&tx, cur.task_id)?;
         // Check open children, unsettled deps, and open gates
         if open_children > 0 {
             return Err(PtError::open_obligation(format!(
@@ -3419,9 +3421,23 @@ fn direct_deps_of(conn: &Connection, task_id: i64) -> PtResult<Vec<i64>> {
     Ok(res)
 }
 
+fn require_no_work_holds(conn: &Connection, tid: i64) -> PtResult<()> {
+    let held = conn
+        .prepare_cached("SELECT work_blockers>0 FROM task_summary WHERE task_id=?1")
+        .map_err(map_sql_err)?
+        .query_row([tid], |r| r.get::<_, bool>(0))
+        .map_err(map_sql_err)?;
+    if held {
+        return Err(PtError::conflict(
+            "work held for remote review; inspect conflicts and sync",
+        ));
+    }
+    Ok(())
+}
+
 /// Collect exact local neighborhood whose readiness / open_deps / immediate_unlocks may change
 /// when `task_id` changes status or retirement replacement.
-fn neighborhood_for_status_change(
+pub(crate) fn neighborhood_for_status_change(
     conn: &Connection,
     task_id: i64,
     parent_id: Option<i64>,
@@ -3481,14 +3497,18 @@ fn neighborhood_for_status_change(
 
 fn is_task_settled(conn: &Connection, mut task_id: i64) -> PtResult<bool> {
     for _ in 0..32 {
-        let row: Option<(String, Option<i64>)> = conn
-            .prepare_cached("SELECT status, replacement_task_id FROM tasks WHERE task_id=?1")
+        let row: Option<(String, Option<i64>, bool)> = conn
+            .prepare_cached(
+                "SELECT status,replacement_task_id,EXISTS(
+                SELECT 1 FROM task_work_bindings JOIN work_items USING(work_uid)
+                WHERE task_id=?1 AND hold_count>0) FROM tasks WHERE task_id=?1",
+            )
             .map_err(map_sql_err)?
-            .query_row([task_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .query_row([task_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .optional()
             .map_err(map_sql_err)?;
-        let Some((status_s, rep)) = row else {
-            return Ok(true);
+        let Some((status_s, rep, false)) = row else {
+            return Ok(false);
         };
         match TaskStatus::parse(&status_s)? {
             TaskStatus::Done => return Ok(true),
@@ -3516,17 +3536,17 @@ pub(crate) fn refresh_tasks_and_plans(
 
     // Pass 1: update counts and readiness for every affected task
     for &tid in affected_tasks {
-        let row: Option<(i64, i64, String, String, Option<String>)> = conn
+        let row = conn
             .prepare_cached(
-                "SELECT plan_id, seq, status, priority, pickup_session FROM tasks WHERE task_id=?1",
+                "SELECT plan_id,seq,status,priority,pickup_session,coalesce((SELECT hold_count FROM task_work_bindings JOIN work_items USING(work_uid) WHERE task_id=?1),0) FROM tasks WHERE task_id=?1",
             )
             .map_err(map_sql_err)?
             .query_row([tid], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,i64>(5)?))
             })
             .optional()
             .map_err(map_sql_err)?;
-        let Some((plan_id, seq, status_s, prio_s, pickup_session)) = row else {
+        let Some((plan_id, seq, status_s, prio_s, pickup_session, work_blockers)) = row else {
             continue;
         };
         plan_ids.insert(plan_id);
@@ -3562,7 +3582,7 @@ pub(crate) fn refresh_tasks_and_plans(
             3
         } else if open_children > 0 {
             2
-        } else if open_deps > 0 || external_blockers > 0 {
+        } else if open_deps > 0 || external_blockers > 0 || work_blockers > 0 {
             1
         } else {
             0
@@ -3593,8 +3613,8 @@ pub(crate) fn refresh_tasks_and_plans(
                 task_id, plan_id, seq, revision, last_event_id, last_note_id,
                 last_structural_event_id, open_children, total_children, open_deps,
                 external_blockers, open_gates, immediate_unlocks, readiness,
-                priority_rank, claim_session, claim_expires_at, claim_epoch
-             ) VALUES (?1,?2,?3,1,?4,?5,?6,?7,?8,?9,?10,?11,0,?12,?13,?14,NULL,0)
+                priority_rank, claim_session, claim_expires_at, claim_epoch,work_blockers
+             ) VALUES (?1,?2,?3,1,?4,?5,?6,?7,?8,?9,?10,?11,0,?12,?13,?14,NULL,0,?15)
              ON CONFLICT(task_id) DO UPDATE SET
                 plan_id = excluded.plan_id,
                 last_event_id = excluded.last_event_id,
@@ -3605,7 +3625,7 @@ pub(crate) fn refresh_tasks_and_plans(
                 open_deps = excluded.open_deps,
                 external_blockers = excluded.external_blockers,
                 open_gates = excluded.open_gates,
-                readiness = excluded.readiness,
+                work_blockers=excluded.work_blockers,readiness = excluded.readiness,
                 priority_rank = excluded.priority_rank",
         )
         .map_err(map_sql_err)?
@@ -3624,6 +3644,7 @@ pub(crate) fn refresh_tasks_and_plans(
             readiness,
             priority.rank(),
             pickup_session,
+            work_blockers,
         ])
         .map_err(map_sql_err)?;
     }
@@ -3640,7 +3661,7 @@ pub(crate) fn refresh_tasks_and_plans(
                  WHERE d.depends_on = ?1
                    AND dt.status IN ('proposed','in_progress')
                    AND ts.open_children = 0
-                   AND ts.external_blockers = 0
+                   AND ts.external_blockers = 0 AND ts.work_blockers=0
                    AND ts.open_deps = 1",
             )
             .map_err(map_sql_err)?

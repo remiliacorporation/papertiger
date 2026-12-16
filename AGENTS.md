@@ -14,7 +14,7 @@ only when needed:
 - **Architecture boundaries**: `.config/boundaries` (enforced on every
   `cargo test` by `crates/papertiger-cli/tests/boundaries.rs`).
 - **Live truth**: `papertiger orient` / `inbox` / `show <id>`, never markdown.
-  This repository's authority is `state/papertiger.sqlite` (schema v15).
+  This repository's authority is `state/papertiger.sqlite` (binary schema v16).
 
 **Do not grow this file with operational detail.** Keep `AGENTS.md` and
 `CLAUDE.md` byte-identical and each under 32 KiB.
@@ -28,9 +28,9 @@ only when needed:
   and `papertiger-store` public APIs (enforced by SQLite admission triggers).
   If a database is missing or schema-empty where work clearly existed, stop and
   ask the operator; never initialize a fresh authority over missing history.
-- `papertiger init` is the only schema migration path (`v14 -> v15` runs
+- `papertiger init` is the only schema migration path (`v14/v15 -> v16` runs
   in-place and losslessly). Read commands refuse older schemas with the exact
-  command to run; run `init` deliberately after taking a `backup`.
+  command to run; use `init --backup <new-path>` deliberately.
 - One canonical planning worktree owns the DB. Linked worktrees and routed
   companion repos resolve to the canonical authority automatically; never
   initialize a second planner inside a linked worktree.

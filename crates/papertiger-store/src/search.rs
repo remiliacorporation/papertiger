@@ -154,12 +154,12 @@ impl Store {
                 let mut stmt2 = self
                     .conn
                     .prepare_cached(
-                        "SELECT DISTINCT t.task_id, t.seq, t.kind, p.slug, t.status, t.title, wb.remote_url
+                        "SELECT DISTINCT t.task_id, t.seq, t.kind, p.slug, t.status, t.title, min(wb.remote_url)
                          FROM work_bindings wb
                          JOIN task_work_bindings twb ON twb.work_uid = wb.work_uid
                          JOIN tasks t ON t.task_id = twb.task_id
                          JOIN plans p ON p.plan_id = t.plan_id
-                         WHERE wb.remote_url LIKE ?1
+                         WHERE wb.identity_state='confirmed' AND wb.remote_url LIKE ?1 GROUP BY t.task_id
                          LIMIT 50",
                     )
                     .map_err(map_sql_err)?;

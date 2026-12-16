@@ -144,6 +144,8 @@ query($owner: String!, $name: String!, $number: Int!) {
                 if let (Some(pr_num), Some(pr_url)) = (src["number"].as_i64(), src["url"].as_str())
                 {
                     linked_prs.push(ObservedPr {
+                        detail_confirmed: false,
+                        merged_at: None,
                         number: pr_num,
                         url: pr_url.to_owned(),
                         state: src["state"].as_str().unwrap_or("UNKNOWN").to_owned(),

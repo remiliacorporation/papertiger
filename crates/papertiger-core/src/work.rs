@@ -99,7 +99,27 @@ impl WorkContract {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IdentityState {
+    Pending,
+    Legacy,
+    Confirmed,
+    Ambiguous,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BodyMode {
+    Observe,
+    OwnedPlain,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkBinding {
+    pub binding_id: i64,
+    pub repository_id: Option<i64>,
+    pub remote_issue_id: Option<i64>,
+    pub identity_state: IdentityState,
+    pub body_mode: BodyMode,
+    pub generation: i64,
     pub work_uid: String,
     pub backend: String,
     pub repository: String,
@@ -109,7 +129,7 @@ pub struct WorkBinding {
     pub remote_number: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remote_url: Option<String>,
-    pub base_revision: String,
+    pub base_revision: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -123,7 +143,16 @@ pub struct WorkRevision {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkObservation {
-    pub work_uid: String,
+    pub binding_id: i64,
+    pub state_reason: Option<String>,
+    pub raw_title: String,
+    pub raw_body: Option<String>,
+    pub updated_remote_at: Option<String>,
+    pub remote_digest: String,
+    pub dialect: String,
+    pub coverage: serde_json::Value,
+    pub relations: serde_json::Value,
+    pub blocking_count: usize,
     pub source: String,
     pub remote_state: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -139,6 +168,10 @@ pub struct WorkObservation {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObservedPr {
+    #[serde(default)]
+    pub detail_confirmed: bool,
+    #[serde(default)]
+    pub merged_at: Option<String>,
     pub number: i64,
     pub url: String,
     pub state: String,
@@ -153,6 +186,8 @@ pub struct ObservedPr {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkConflict {
+    /// None only for legacy holds or pure merge results not yet bound by the store.
+    pub binding_id: Option<i64>,
     pub conflict_id: String,
     pub work_uid: String,
     pub field: String,
@@ -373,6 +408,7 @@ fn make_conflict(
     let id_input = format!("{work_uid}\0{field}\0{base}\0{local}\0{remote}");
     let digest = sha256_hex(id_input.as_bytes());
     WorkConflict {
+        binding_id: None,
         conflict_id: format!("c-{}", &digest[..12]),
         work_uid: work_uid.to_owned(),
         field: field.to_owned(),
@@ -600,4 +636,13 @@ pub fn render_public_brief(
     out.push_str("- Follow the repository's pull request template and required checks.\n");
     out.push_str("- State what changed, which checks ran, and any unverified limitations.\n");
     Ok(out)
+}
+
+impl ObservedPr {
+    pub fn is_reviewable(&self) -> bool {
+        self.detail_confirmed
+            && self.state.eq_ignore_ascii_case("open")
+            && self.merged_at.is_none()
+            && !self.is_draft
+    }
 }

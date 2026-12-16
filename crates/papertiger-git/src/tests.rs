@@ -87,6 +87,12 @@ fn authority_discovery_handles_explicit_root_worktree_and_routes() {
         std::fs::canonicalize(&db_path).unwrap()
     );
 
+    std::fs::remove_file(&db_path).unwrap();
+    let missing = resolve_authority(&wt_repo, None, None);
+    assert_eq!(missing.source, AuthoritySource::LinkedWorktreeMainTree);
+    assert!(!missing.exists);
+    std::fs::write(&db_path, b"placeholder").unwrap();
+
     // Explicit --project-root pointing to nonexistent DB honestly reports exists=false!
     let missing_res = resolve_authority(&main_repo, None, Some(&companion));
     assert_eq!(missing_res.source, AuthoritySource::ExplicitProjectRoot);

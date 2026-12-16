@@ -257,7 +257,7 @@ pub fn parse_args(raw: &[String]) -> PtResult<ParsedCli> {
 
     let mut cur = Cursor::new(&rest[1..]);
     let action = match first {
-        "init" => CliAction::Ops(Command::Init),
+        "init" => parse_init(&mut cur)?,
         "orient" | "status" => parse_orient(&mut cur)?,
         "inbox" | "triage" => parse_inbox(&mut cur)?,
         "focus" | "next" => parse_focus(&mut cur)?,
@@ -1491,11 +1491,28 @@ fn parse_share(cur: &mut Cursor<'_>) -> PtResult<CliAction> {
     Ok(CliAction::Ops(Command::Share { seq, repo, dry_run }))
 }
 
+fn parse_init(cur: &mut Cursor<'_>) -> PtResult<CliAction> {
+    let Some(tok) = cur.next() else {
+        return Ok(CliAction::Ops(Command::Init));
+    };
+    let (flag, value) = split_flag(tok);
+    if flag != "--backup" {
+        return Err(PtError::invalid("init accepts only --backup NEW_PATH"));
+    }
+    let dest = take_val(flag, value, cur)?;
+    if dest.trim().is_empty() || dest.starts_with('-') || cur.next().is_some() {
+        return Err(PtError::invalid("init requires a single new backup path"));
+    }
+    Ok(CliAction::Ops(Command::InitBackedUp { dest: dest.into() }))
+}
 fn parse_sync(cur: &mut Cursor<'_>) -> PtResult<CliAction> {
     let mut repo = None;
     while let Some(tok) = cur.next() {
         let (f, val) = split_flag(tok);
         match f {
+            "--recover" if val.is_none() && repo.is_none() && cur.next().is_none() => {
+                return Ok(CliAction::Ops(Command::RecoverSync));
+            }
             "--repo" if repo.is_none() => repo = Some(take_val(f, val, cur)?.to_owned()),
             other => {
                 return Err(PtError::invalid(format!(

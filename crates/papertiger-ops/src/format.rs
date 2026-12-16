@@ -36,7 +36,7 @@ fn render_json(outcome: &Outcome) -> String {
                     "session": d.task.claim_session,
                 })
             });
-            let v = serde_json::json!({
+            let mut v = serde_json::json!({
                 "schema": "papertiger.task_context.v9",
                 "task": d.task,
                 "parent": d.parent_ref,
@@ -56,6 +56,9 @@ fn render_json(outcome: &Outcome) -> String {
                 "work_url": d.work_url,
                 "open_conflicts": d.open_conflicts,
             });
+            if !d.work_urls.is_empty() {
+                v["work_urls"] = serde_json::json!(d.work_urls);
+            }
             serde_json::to_string(&v).unwrap_or_else(|_| "{}".into())
         }
         Outcome::List(p) => {
@@ -156,19 +159,30 @@ fn render_agent(outcome: &Outcome) -> String {
     match outcome {
         Outcome::Init { db_path, outcome } => match outcome {
             InitOutcome::Created => {
-                let _ = writeln!(out, "created {db_path} (v15)");
+                let _ = writeln!(
+                    out,
+                    "created {db_path} (v{})",
+                    papertiger_core::SCHEMA_VERSION
+                );
             }
             InitOutcome::Current => {
-                let _ = writeln!(out, "current {db_path} (v15)");
+                let _ = writeln!(
+                    out,
+                    "current {db_path} (v{})",
+                    papertiger_core::SCHEMA_VERSION
+                );
             }
             InitOutcome::Migrated {
                 from,
                 to,
                 archived_mise_rows,
+                archived_work_rows,
+                backup,
             } => {
                 let _ = writeln!(
                     out,
-                    "migrated {db_path} v{from}->v{to} (archived_mise={archived_mise_rows})"
+                    "migrated {db_path} v{from}->v{to} (archived_mise={archived_mise_rows}, archived_work={archived_work_rows}) backup {} sha256:{}",
+                    backup.destination, backup.sha256
                 );
             }
         },
@@ -333,7 +347,7 @@ fn render_agent(outcome: &Outcome) -> String {
                     .collect();
                 let _ = writeln!(out, "commits: {}", shas.join(", "));
             }
-            if let Some(ref url) = d.work_url {
+            for url in &d.work_urls {
                 let _ = writeln!(out, "remote: {url}");
             }
             if !d.open_conflicts.is_empty() {
@@ -560,11 +574,16 @@ fn render_agent(outcome: &Outcome) -> String {
         Outcome::Backup(b) => {
             let _ = writeln!(
                 out,
-                "backup {} ({} B, sha256:{}, @{})",
+                "backup {} ({} B, sha256:{}, @{}, {})",
                 b.destination,
                 b.bytes,
-                &b.sha256[..16],
-                b.head_event_id
+                b.sha256,
+                b.head_event_id,
+                if b.commitment_available {
+                    &b.head_digest
+                } else {
+                    "commitment unavailable"
+                }
             );
         }
         Outcome::Export {

@@ -603,7 +603,7 @@ fn evidence_verify_supports_file_note_commit_and_scope_invalidation() {
 }
 
 #[test]
-fn lossless_v14_to_v15_migration_preserves_rows_and_archives_mise() {
+fn lossless_v14_to_v16_migration_preserves_rows_and_archives_mise() {
     let dir = temp_dir("migrate_v14");
     let db = dir.join("legacy.sqlite");
     {
@@ -668,15 +668,28 @@ fn lossless_v14_to_v15_migration_preserves_rows_and_archives_mise() {
     let mismatch = Store::open_read_only(&db).err().expect("should refuse v14");
     assert_eq!(mismatch.code, ErrorCode::SchemaMismatch);
 
-    // Init migrates in-place losslessly!
-    let (store, outcome) = Store::init(&db).unwrap();
+    assert!(Store::init(&db).is_err());
+    let dest = dir.join("pristine.sqlite");
+    let (store, outcome) = Store::init_with_backup(&db, &dest).unwrap();
+    let InitOutcome::Migrated {
+        from: 14,
+        to: 16,
+        archived_mise_rows: 1,
+        backup,
+        ..
+    } = outcome
+    else {
+        panic!("unexpected migration outcome")
+    };
+    assert!(!backup.commitment_available);
+    assert_eq!(backup.head_event_id, 1);
     assert_eq!(
-        outcome,
-        InitOutcome::Migrated {
-            from: 14,
-            to: 15,
-            archived_mise_rows: 1
-        }
+        Connection::open(&dest)
+            .unwrap()
+            .query_row("SELECT count(*) FROM task_mise_projections", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        1
     );
     let audit = store.audit(true).unwrap();
     assert!(audit.ok, "migrated audit findings: {:?}", audit.findings);
@@ -754,12 +767,439 @@ fn backup_and_export_import_round_trip() {
     assert!(b.bytes > 0);
     assert_eq!(b.sha256.len(), 64);
 
+    let restored = Store::open_read_only(&backup_path).unwrap();
+    assert!(restored.restore_required().unwrap());
+    assert!(restored.audit(true).unwrap().ok);
+    drop(restored);
     let exported = store.export_json().unwrap();
+    assert!(exported.get("work_bindings").is_none());
     let (mut store2, _) = Store::init(&db2).unwrap();
     let imp = store2.import_json(&exported).unwrap();
     assert_eq!(imp.plans, 1);
     assert_eq!(imp.tasks, 1);
+    assert!(!store2.restore_required().unwrap());
     assert!(store2.audit(true).unwrap().ok);
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn fixture_v15(path: &std::path::Path) -> Connection {
+    let conn = Connection::open(path).unwrap();
+    crate::configure_connection(&conn, false).unwrap();
+    conn.execute_batch(crate::schema::CORE_TABLES_DDL).unwrap();
+    conn.execute_batch(crate::schema::V15_ADDITIONS_DDL)
+        .unwrap();
+    crate::write_guard::admit_connection(&conn).unwrap();
+    crate::write_guard::install_v15(&conn).unwrap();
+    conn.execute_batch("INSERT INTO meta VALUES('authority','papertiger.planner'),('schema_version','15');
+        INSERT INTO plans(plan_id,slug,title,created_at,updated_at) VALUES(1,'old','Old','t','t');
+        INSERT INTO tasks(task_id,seq,plan_id,title,kind,created_at,updated_at,pickup_session) VALUES(1,1,1,'Preserved milestone','feature','t','t','owner');
+        INSERT INTO task_summary(task_id,plan_id,seq,revision,claim_session,claim_expires_at,claim_epoch) VALUES(1,1,1,19,'owner','later',7);
+        INSERT INTO events(event_id,at,actor,entity,entity_id,entity_seq,kind) VALUES(1,'t','test','task',1,1,'create');
+        INSERT INTO work_items VALUES('w','github','Public','{}','def','acc','rev','t','t');
+        INSERT INTO task_work_bindings VALUES(1,'w','t');
+        INSERT INTO work_bindings VALUES('w','github','org/one','node',17,'old-url','rev','t');
+        INSERT INTO work_observations VALUES('w','github','open','[]','[]','[]','digest',1,'t');").unwrap();
+    crate::schema::rebuild_commitments(&conn).unwrap();
+    crate::schema::rebuild_fts(&conn).unwrap();
+    conn
+}
+
+#[test]
+fn old_reads_refuse_backup_works_and_failed_init_is_atomic() {
+    let dir = temp_dir("old_backup");
+    let db = dir.join("planner.sqlite");
+    let conn = fixture_v15(&db);
+    conn.execute_batch("CREATE TABLE sync_attempts(unexpected TEXT)")
+        .unwrap();
+    drop(conn);
+    for result in [
+        Store::open_read_only(&db),
+        Store::open_read_write(&db),
+        Store::open_for_repair(&db),
+    ] {
+        let err = result.err().unwrap();
+        assert_eq!(err.code, ErrorCode::SchemaMismatch);
+        assert!(err.hint.unwrap().contains("init --backup"));
+    }
+    let copy = dir.join("before.sqlite");
+    let receipt = Store::backup_existing(&db, &copy).unwrap();
+    assert_eq!(receipt.schema_version, 15);
+    assert!(Store::init_with_backup(&db, &copy).is_err());
+    assert_eq!(
+        papertiger_core::hash_file_sha256(&copy).unwrap().0,
+        receipt.sha256
+    );
+    assert!(Store::init_with_backup(&db, &dir.join("other.sqlite")).is_err());
+    let conn = Connection::open(&db).unwrap();
+    assert_eq!(crate::authority_version(&conn, &db).unwrap(), 15);
+    assert!(crate::write_guard::check_v15(&conn).unwrap().is_clean());
+    assert_eq!(
+        conn.query_row("SELECT base_revision FROM work_bindings", [], |r| r
+            .get::<_, String>(0))
+            .unwrap(),
+        "rev"
+    );
+    drop(conn);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn v15_upgrade_preserves_claims_commitments_fts_and_guard_drift_refusal() {
+    let dir = temp_dir("v15");
+    let db = dir.join("planner.sqlite");
+    let conn = fixture_v15(&db);
+    conn.execute_batch("CREATE TRIGGER foreign_guard BEFORE UPDATE ON tasks BEGIN SELECT 1; END")
+        .unwrap();
+    let before = dir.join("before.sqlite");
+    assert!(Store::init_with_backup(&db, &before).is_err());
+    assert!(!before.exists());
+    conn.execute_batch("DROP TRIGGER foreign_guard").unwrap();
+    drop(conn);
+    let (store, outcome) = Store::init_with_backup(&db, &before).unwrap();
+    let InitOutcome::Migrated {
+        from: 15,
+        to: 16,
+        archived_work_rows: 2,
+        backup,
+        ..
+    } = outcome
+    else {
+        panic!("unexpected outcome")
+    };
+    assert_eq!(store.head_commitment().unwrap(), (1, backup.head_digest));
+    assert!(store.conn().query_row("SELECT revision=19 AND claim_epoch=7 AND claim_expires_at='later' AND claim_session='owner' AND work_blockers>0 AND readiness=1 FROM task_summary",[],|r|r.get::<_,bool>(0)).unwrap());
+    assert_eq!(
+        store
+            .conn()
+            .query_row(
+                "SELECT count(*) FROM task_fts WHERE task_fts MATCH 'milestone'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+        1
+    );
+    let b = store
+        .get_work_binding("w", "github", "ORG/one")
+        .unwrap()
+        .unwrap();
+    assert_eq!(b.identity_state, papertiger_core::IdentityState::Legacy);
+    assert!(b.base_revision.is_none());
+    assert!(store.conn().query_row("SELECT blocking_count>0 AND reviewable_pr_count=0 AND NOT structured_complete FROM work_observations",[],|r|r.get::<_,bool>(0)).unwrap());
+    let audit = store.audit(true).unwrap();
+    assert!(audit.ok, "{:?}", audit.findings);
+    drop(store);
+    assert_eq!(Store::init(&db).unwrap().1, InitOutcome::Current);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn migration_quarantines_ambiguous_observations_conflicts_and_legacy_sends() {
+    let dir = temp_dir("legacy");
+    let db = dir.join("planner.sqlite");
+    fixture_v15(&db).execute_batch("INSERT INTO work_bindings VALUES('w','github','ORG/ONE','other',18,'other-url','rev','t'),('w','github','org/two','node',17,'url','rev','t');
+        INSERT INTO work_conflicts VALUES('choice','w','acceptance','a,b','local','remote',1,NULL,'t',NULL);
+        INSERT INTO sync_outbox VALUES ('op','w','github','org/one','create_issue','rev','{}','uncertain',1,'receipt','t','t'),('link','w','github','org/one','link_sub_issue','rev','{}','deferred_conflict_check',0,NULL,'t','t')").unwrap();
+    let (mut store, _) = Store::init_with_backup(&db, &dir.join("pre.sqlite")).unwrap();
+    assert_eq!(store.legacy_hold_count().unwrap(), 7);
+    assert_eq!(store.list_work_conflicts(false).unwrap().len(), 7);
+    assert!(store.get_work_binding("w", "github", "org/one").is_err());
+    assert!(store.conn().query_row("SELECT count(*)=3 AND min(identity_state)='ambiguous' AND max(identity_state)='ambiguous' FROM work_bindings",[],|r|r.get::<_,bool>(0)).unwrap());
+    assert!(store.conn().query_row("SELECT NOT EXISTS(SELECT 1 FROM sync_outbox) AND NOT EXISTS(SELECT 1 FROM work_observations) AND EXISTS(SELECT 1 FROM work_legacy WHERE legacy_key='op' AND json_extract(row_json,'$.remote_receipt')='receipt')",[],|r|r.get::<_,bool>(0)).unwrap());
+    assert!(
+        store
+            .task_start(&test_session("test"), 1, None, true)
+            .is_err()
+    );
+    assert_eq!(store.show(1, 1).unwrap().open_conflicts.len(), 7);
+    assert!(
+        store
+            .audit(true)
+            .unwrap()
+            .findings
+            .iter()
+            .any(|f| f.check == "legacy_review")
+    );
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn no_foreign_empty_or_future_authority_is_migrated() {
+    let dir = temp_dir("refuse_init");
+    let db = dir.join("existing.sqlite");
+    assert!(Store::init_with_backup(&db, &dir.join("pre")).is_err());
+    assert!(!db.exists());
+    std::fs::File::create_new(&db).unwrap();
+    assert!(Store::init(&db).is_err());
+    let conn = Connection::open(&db).unwrap();
+    for sql in [
+        "CREATE TABLE meta(key TEXT PRIMARY KEY,value TEXT)",
+        "INSERT INTO meta VALUES('authority','other'),('schema_version','14')",
+        "UPDATE meta SET value='papertiger.planner' WHERE key='authority';UPDATE meta SET value='99' WHERE key='schema_version'",
+    ] {
+        conn.execute_batch(sql).unwrap();
+        assert!(Store::init(&db).is_err());
+        assert!(Store::init_with_backup(&db, &dir.join("pre")).is_err());
+    }
+    drop(conn);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn work_fixture(store: &mut Store) -> String {
+    let session = test_session("fixture");
+    store
+        .plan_add(
+            &session,
+            &NewPlan {
+                slug: "work".into(),
+                title: "Work".into(),
+                intent: String::new(),
+            },
+        )
+        .unwrap();
+    store
+        .task_add(
+            &session,
+            &NewTask {
+                plan: Some("work".into()),
+                title: "Milestone".into(),
+                intent: "Document startup".into(),
+                kind: TaskKind::Feature,
+                priority: Priority::Next,
+                parent_seq: None,
+                tags: vec![],
+                needs_seqs: vec![],
+                request_id: None,
+            },
+        )
+        .unwrap();
+    let contract = store.build_contract_from_task(1).unwrap();
+    store
+        .bind_task_to_work_item(&session, 1, &contract)
+        .unwrap()
+        .work_uid
+}
+fn bind(
+    store: &mut Store,
+    uid: &str,
+    repo: &str,
+    rid: i64,
+    id: i64,
+    node: &str,
+) -> papertiger_core::PtResult<i64> {
+    store.insert_confirmed_binding(
+        uid,
+        &crate::work_store::ConfirmedIssue {
+            repository: repo,
+            repository_id: rid,
+            number: 17,
+            issue_id: id,
+            node_id: node,
+            url: &format!("https://github.com/{repo}/issues/17"),
+        },
+    )
+}
+fn observation(binding_id: i64) -> papertiger_core::WorkObservation {
+    papertiger_core::WorkObservation {
+        binding_id,
+        source: "github".into(),
+        remote_state: "open".into(),
+        state_reason: None,
+        assignees: vec![],
+        labels: vec![],
+        linked_prs: vec![],
+        observed_at: "now".into(),
+        body_digest: "digest".into(),
+        structured_complete: false,
+        raw_title: format!("Title {binding_id}"),
+        raw_body: None,
+        remote_digest: "raw".into(),
+        updated_remote_at: None,
+        dialect: "foreign".into(),
+        coverage: serde_json::json!({}),
+        relations: serde_json::json!({}),
+        blocking_count: 1,
+    }
+}
+
+#[test]
+fn duplicate_remote_ids_nodes_and_repo_numbers_refuse_binding() {
+    let mut store = Store::open_in_memory().unwrap();
+    let uid = work_fixture(&mut store);
+    let id = bind(&mut store, &uid, "org/one", 1, 6991062935, "node").unwrap();
+    assert_eq!(
+        store
+            .binding_by_issue_id("github", 6991062935)
+            .unwrap()
+            .unwrap()
+            .binding_id,
+        id
+    );
+    for (repo, rid, issue, node) in [
+        ("org/two", 2, 6991062935, "other"),
+        ("org/two", 2, 8, "node"),
+        ("Org/ONE", 2, 9, "other"),
+        ("org/two", 1, 9, "other"),
+        ("org/one", 1, 8, "other"),
+    ] {
+        assert!(bind(&mut store, &uid, repo, rid, issue, node).is_err());
+    }
+}
+#[test]
+fn two_repositories_same_number_have_distinct_observations_and_one_task_row() {
+    let mut store = Store::open_in_memory().unwrap();
+    let uid = work_fixture(&mut store);
+    for i in [1, 2] {
+        let id = bind(
+            &mut store,
+            &uid,
+            &format!("org/repo{i}"),
+            i,
+            100 + i,
+            &format!("n{i}"),
+        )
+        .unwrap();
+        let b = store.binding_by_id(id).unwrap().unwrap();
+        store.record_observation(&b, &observation(id), &[]).unwrap();
+    }
+    let detail = store.show(1, 1).unwrap();
+    assert!(detail.work_url.is_none());
+    assert_eq!(detail.work_urls.len(), 2);
+    assert_eq!(
+        store
+            .list(&ListFilter {
+                all_plans: true,
+                ..Default::default()
+            })
+            .unwrap()
+            .items
+            .len(),
+        1
+    );
+    assert_eq!(
+        store
+            .conn()
+            .query_row(
+                "SELECT count(DISTINCT raw_title) FROM work_observations",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+        2
+    );
+    crate::schema::rebuild_all_projections(store.conn()).unwrap();
+    assert!(
+        store
+            .task_claim_next(&test_session("worker"), &ClaimFilter::default())
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .task_start(&test_session("worker"), 1, None, true)
+            .is_err()
+    );
+}
+
+#[test]
+fn inbox_filters_closed_merged_draft_unknown_before_limit_and_preserves_commit_reason() {
+    let mut store = Store::open_in_memory().unwrap();
+    let uid = work_fixture(&mut store);
+    store
+        .task_start(&test_session("fixture"), 1, None, false)
+        .unwrap();
+    store.conn().execute_batch("INSERT INTO commit_associations(task_id,repository,commit_oid,recorded_at) VALUES(1,'repo','oid','now')").unwrap();
+    let id = bind(&mut store, &uid, "org/one", 1, 99, "node").unwrap();
+    let mut b = store.binding_by_id(id).unwrap().unwrap();
+    let mut obs = observation(id);
+    obs.blocking_count = 0;
+    for (state, draft, confirmed, merged) in [
+        ("CLOSED", false, true, false),
+        ("OPEN", false, true, true),
+        ("OPEN", true, true, false),
+        ("OPEN", false, false, false),
+        ("OPEN", false, true, false),
+    ] {
+        obs.linked_prs = vec![papertiger_core::work::ObservedPr {
+            number: 8,
+            url: "url".into(),
+            state: state.into(),
+            is_draft: draft,
+            head_oid: None,
+            checks_state: None,
+            author: None,
+            detail_confirmed: confirmed,
+            merged_at: merged.then(|| "today".into()),
+        }];
+        store.record_observation(&b, &obs, &[]).unwrap();
+        assert!(store.record_observation(&b, &obs, &[]).is_err());
+        b = store.binding_by_id(id).unwrap().unwrap();
+        let reviews = store.inbox(None, 5).unwrap().ready_to_review;
+        assert_eq!(reviews.len(), 1);
+        assert_eq!(
+            reviews[0].reason.starts_with("linked"),
+            state == "OPEN" && confirmed && !merged && !draft
+        );
+    }
+    store.mark_observation_stale(&b).unwrap();
+    assert!(store.inbox(None, 5).unwrap().ready_to_review.is_empty());
+}
+
+#[test]
+fn backup_restore_blocks_even_explicit_replay_until_recovery() {
+    let dir = temp_dir("restore");
+    let db = dir.join("db.sqlite");
+    let copy = dir.join("copy.sqlite");
+    let (mut store, _) = Store::init(&db).unwrap();
+    let uid = work_fixture(&mut store);
+    let id = bind(&mut store, &uid, "org/one", 1, 99, "node").unwrap();
+    store.conn().execute("INSERT INTO sync_outbox(operation_id,work_uid,binding_id,op_kind,expected_revision,payload_json,payload_digest,plan_digest,plan_json,approval_generation,ordinal,state,created_at,updated_at) VALUES('op',?1,?2,'create_issue','rev','{}','digest','plan','{}',0,1,'pending','t','t')",rusqlite::params![uid,id]).unwrap();
+    store.conn().execute_batch("INSERT INTO sync_drainer VALUES(1,'stale','t');INSERT INTO sync_attempts(operation_id,attempt,token,started_at) VALUES('op',1,'attempt','t')").unwrap();
+    let receipt = store.backup(&copy).unwrap();
+    assert_eq!(
+        receipt.sha256,
+        papertiger_core::hash_file_sha256(&copy).unwrap().0
+    );
+    assert!(!store.restore_required().unwrap());
+    assert!(store.backup(&copy).is_err());
+    let mut restored = Store::open_read_write(&copy).unwrap();
+    assert!(restored.require_publication_enabled().is_err());
+    let lock = restored.lock_sync().unwrap();
+    assert!(restored.recover_sync().is_err());
+    drop(lock);
+    assert_eq!(restored.recover_sync().unwrap(), 1);
+    restored.require_publication_enabled().unwrap();
+    assert!(restored.conn().query_row("SELECT state='uncertain' AND NOT EXISTS(SELECT 1 FROM sync_drainer) AND EXISTS(SELECT 1 FROM sync_attempts) FROM sync_outbox",[],|r|r.get::<_,bool>(0)).unwrap());
+    assert!(restored.audit(true).unwrap().ok);
+    drop(restored);
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn new_authoritative_tables_require_admission() {
+    let dir = temp_dir("guards");
+    let db = dir.join("db.sqlite");
+    drop(Store::init(&db).unwrap());
+    let raw = Connection::open(&db).unwrap();
+    for table in [
+        "work_legacy",
+        "sync_attempts",
+        "sync_drainer",
+        "work_bindings",
+        "work_observations",
+        "work_conflicts",
+        "sync_outbox",
+    ] {
+        assert!(
+            raw.execute(&format!("DELETE FROM {table}"), [])
+                .unwrap_err()
+                .to_string()
+                .contains(crate::write_guard::ADMISSION_FN)
+        );
+    }
+    drop(raw);
+    std::fs::remove_dir_all(dir).unwrap();
 }

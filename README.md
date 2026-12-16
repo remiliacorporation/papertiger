@@ -13,7 +13,7 @@ Papertiger keeps your plan in a single local SQLite database (`state/papertiger.
 - **Built for real multi-session and multi-worktree work:** One canonical database per project automatically serves every linked Git worktree and routed companion repository, with atomic task claiming (`claim --next`) and lease expiry so parallel agents do not step on each other.
 - **Evidence that stays honest after code changes:** Closing work (`finish`) refuses unstarted tasks, blank outcomes, open gates, unfinished children, and unresolved remote conflicts. Verification evidence can point to hashed files, recorded notes, Git commits, or PRs—and `evidence verify` checks `git diff` against declared files to flag stale proofs after later commits.
 - **Sub-millisecond reads and hybrid search:** Materialized task and plan summaries make `orient` and `inbox` instant even on databases with thousands of tasks. `find` combines exact handle/commit/URL/tag lookups, dual SQLite FTS5 indexes with code-aware tokenization (`CamelCase`, `snake_case`, file paths), typo fallback, and graph-proximity ranking (`--near`).
-- **GitHub observations:** Explicit `sync` refreshes local observations of previously linked issues. It never writes to GitHub.
+- **GitHub observations:** Explicit `sync` refreshes local observations of identity-confirmed issues. It never writes to GitHub.
 - **Low token overhead for coding agents:** Compact `--format agent` views, subtree-bounded `brief` output, on-demand command/schema lookup (`commands`, `schema`), a fast native Rust `SessionStart` hook, and a built-in stdio MCP server (`papertiger mcp`) keep context windows lean across Claude Code, Codex, Antigravity, Pi, OpenCode, and Cursor.
 - **Minimal footprint:** Single native Rust binary, `#![forbid(unsafe_code)]`, and three direct external dependencies (`rusqlite`, `serde`, `serde_json`).
 
@@ -22,7 +22,7 @@ Papertiger keeps your plan in a single local SQLite database (`state/papertiger.
 ## Quick Start
 
 ```bash
-# Initialize a project database (or upgrade an existing 1.0 database in place)
+# Initialize a new project database (see below for upgrades)
 papertiger init
 papertiger plan add core "Core Platform"
 
@@ -46,7 +46,7 @@ Already finished work before opening the planner? Use `papertiger record` to log
 
 ## Collaborating on GitHub (Zero Lock-In)
 
-Run `papertiger sync --repo OWNER/REPO` to fetch observations via `gh` for existing issue bindings. Each issue costs a network request. This is a partial view: not all links, labels, or dependencies are visible. Inspect local disagreements with `papertiger conflicts`.
+Run `papertiger sync --repo OWNER/REPO` to fetch observations via `gh` for confirmed issue bindings. Each issue costs a network request. This is a partial view: not all links, labels, or dependencies are visible. Inspect local disagreements with `papertiger conflicts`.
 
 Refresh never drains queued work, changes task prose, imports children or updates GitHub. `share`, `resolve` and `public-brief` are disabled during the publication safety transition. Keep manual changes on GitHub; a read followed by a write cannot guarantee that nobody else edited the issue in between.
 
@@ -80,15 +80,20 @@ papertiger install --check
 - **Session-start hook:** `papertiger hook session-start` (or `--target claude` for Claude Code, `--target plain` for scripts) inspects the active repository in milliseconds and emits a compact summary of active and ready tasks—or empty output outside Papertiger repositories.
 - **MCP server:** `papertiger mcp` runs a synchronous stdio JSON-RPC 2.0 server exposing nine outcome-oriented tools and read-only resources for MCP-capable clients.
 
-### Upgrading from Papertiger 1.0
+### Backups, upgrades and recovery
 
-Papertiger 2.0 migrates schema v14 databases to v15 losslessly in place. Take a backup first, then run `init`:
+Use `papertiger backup --output NEW_PATH` for a verified SQLite snapshot. JSON `export`/`import` is a local projection, **not** a recovery format: it omits multiplayer state. Never initialize over a missing planner.
+
+For an identified v14 or v15 authority, `init --backup` reserves a writer, verifies a new backup of the old schema, then migrates in one transaction. Plain `init` cannot upgrade. Use a new destination each time:
 
 ```bash
-papertiger backup --output state/papertiger-v14-backup.sqlite
-papertiger init
-papertiger audit --deep
+papertiger --db SOURCE init --backup NEW_PATH
+papertiger --db SOURCE audit --deep
 ```
+
+Migration retains old issue identities, observations, conflicts and operations for review. It does not confirm old bases or replay queued work. `conflicts` lists local review holds. Legacy bindings are skipped by pull until their identities can be confirmed. In `show`, only one confirmed destination gives a single URL; multiple URLs are listed separately.
+
+Stop all writers before restoring. A v16 online backup carries a restore marker on the copy, not the source. On the restored authority run `papertiger sync --recover` **locally**, then `audit --deep`. Recovery revokes approvals, marks observations stale and treats pending creates as uncertain: the original could have sent them after the backup. Verify remote identities before any new review. An external byte copy has no reliable restore marker: use the same recovery procedure and never operate two copies as independent publishers.
 
 Legacy `papertiger-mise` from 1.0 was retired in 2.0 and remains preserved at Git tag `archive/mise-v1`.
 
@@ -101,7 +106,7 @@ Papertiger is organized into seven role-bounded Rust crates enforced automatical
 | Crate | Role | Responsibility |
 | --- | --- | --- |
 | `papertiger-core` | `core` | Domain types, pure-Rust SHA-256, RFC 3339 / UUIDv7, code-aware tokenizer, leak guard, 3-way merge |
-| `papertiger-store` | `store` | SQLite WAL + dual FTS5 storage, v14→v15 migration, write guards, projections, search, audit, backup |
+| `papertiger-store` | `store` | SQLite WAL + dual FTS5 storage, v14/v15→v16 migration, write guards, projections, search, audit, backup |
 | `papertiger-git` | `adapter` | Zero-subprocess `.git` / worktree / route discovery and Git commit/diff plumbing |
 | `papertiger-github` | `adapter` | Pull-only `gh` CLI transport and observations |
 | `papertiger-ops` | `verbs` | Unified verb catalog (`commands` / `schema`), session metadata, dispatcher, output formatters |

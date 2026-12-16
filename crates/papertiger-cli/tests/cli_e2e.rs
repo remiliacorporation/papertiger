@@ -431,3 +431,40 @@ fn v1_consumer_cli_json_contracts_work_drop_in() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn init_backup_refusal_and_projection_help_are_actionable() {
+    let dir = temp_dir("migration");
+    for args in [
+        vec!["init", "--backup", "copy.sqlite"],
+        vec!["init", "--backup"],
+        vec!["init", "extra"],
+        vec!["init", "--backup", "one", "--backup", "two"],
+    ] {
+        assert!(!run_pt(&dir, &args).status.success());
+    }
+    assert!(!dir.join("state/papertiger.sqlite").exists());
+    assert!(run_pt(&dir, &["init"]).status.success());
+    assert!(
+        run_pt(&dir, &["backup", "--output", "copy.sqlite"])
+            .status
+            .success()
+    );
+    assert!(!run_pt(&dir, &["backup", "copy.sqlite"]).status.success());
+    assert!(
+        run_pt(&dir, &["--db", "copy.sqlite", "sync", "--recover"])
+            .status
+            .success()
+    );
+    for args in [
+        vec!["sync", "--recover=false"],
+        vec!["sync", "--recover", "--repo", "org/repo"],
+        vec!["sync", "--apply"],
+        vec!["sync", "--push"],
+    ] {
+        assert!(!run_pt(&dir, &args).status.success());
+    }
+    let help = run_pt(&dir, &["schema", "export", "--json"]);
+    assert!(String::from_utf8_lossy(&help.stdout).contains("projection"));
+    std::fs::remove_dir_all(dir).unwrap();
+}

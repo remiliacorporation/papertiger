@@ -50,6 +50,10 @@ impl AppContext {
 #[derive(Debug, Clone)]
 pub enum Command {
     Init,
+    InitBackedUp {
+        dest: PathBuf,
+    },
+    RecoverSync,
     Orient {
         plan: Option<String>,
         limit: usize,
@@ -407,9 +411,24 @@ pub fn execute(ctx: &AppContext, cmd: Command) -> PtResult<Outcome> {
         Command::RouteClear => {
             return Ok(Outcome::Route(route_clear(&ctx.cwd)?));
         }
-        Command::Init => {
+        Command::Init | Command::InitBackedUp { .. } => {
             let res = ctx.resolve();
-            let (_store, outcome) = Store::init(&res.db_path)?;
+            if !res.exists
+                && matches!(
+                    res.source,
+                    papertiger_git::AuthoritySource::GitCommonRoute
+                        | papertiger_git::AuthoritySource::LinkedWorktreeMainTree
+                )
+            {
+                return Err(PtError::authority_missing(
+                    "missing canonical authority; restore it before continuing",
+                ));
+            }
+            let (_store, outcome) = if let Command::InitBackedUp { dest } = cmd {
+                Store::init_with_backup(&res.db_path, &dest)?
+            } else {
+                Store::init(&res.db_path)?
+            };
             return Ok(Outcome::Init {
                 db_path: res.db_path.display().to_string(),
                 outcome,
@@ -517,9 +536,19 @@ pub fn execute(ctx: &AppContext, cmd: Command) -> PtResult<Outcome> {
             let store = Store::open_read_only(&res.db_path)?;
             Ok(Outcome::Audit(store.audit(deep)?))
         }
-        Command::Backup { dest } => {
-            let store = Store::open_read_only(&res.db_path)?;
-            Ok(Outcome::Backup(store.backup(&dest)?))
+        Command::Backup { dest } => Ok(Outcome::Backup(Store::backup_existing(
+            &res.db_path,
+            &dest,
+        )?)),
+        Command::RecoverSync => {
+            let count = Store::open_read_write(&res.db_path)?.recover_sync()?;
+            Ok(Outcome::Sync(SyncReport {
+                repository: "local recovery".into(),
+                warnings: vec![format!(
+                    "{count} operations held; refresh and review before publication. No network used."
+                )],
+                ..Default::default()
+            }))
         }
         Command::Export { out } => {
             let store = Store::open_read_only(&res.db_path)?;
@@ -960,6 +989,7 @@ pub fn execute(ctx: &AppContext, cmd: Command) -> PtResult<Outcome> {
             )?))
         }
         Command::Init
+        | Command::InitBackedUp { .. }
         | Command::RouteShow
         | Command::RouteSet { .. }
         | Command::RouteClear

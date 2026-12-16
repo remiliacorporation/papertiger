@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use papertiger_core::{
-    ErrorCode, Priority, ProvenanceSource, PtError, PtResult, SessionInfo, TaskKind, WorkBinding,
+    ErrorCode, Priority, ProvenanceSource, PtError, PtResult, SessionInfo, TaskKind,
     render_github_markdown, work::ObservedPr,
 };
 use papertiger_store::Store;
@@ -148,6 +148,9 @@ fn hostile_zero_lock_in_multiplayer_acceptance_suite() {
         )
         .unwrap();
 
+    store
+        .task_start(&onno, public_children[1], None, false)
+        .unwrap();
     let entries = store.collect_shareable_subtree(root).unwrap();
     assert_eq!(entries.iter().filter(|(_, included)| !included).count(), 2);
     let gh = MockGitHub::default();
@@ -162,15 +165,17 @@ fn hostile_zero_lock_in_multiplayer_acceptance_suite() {
         let node_id = format!("node_{number}");
         let url = format!("https://github.com/{repo}/issues/{number}");
         store
-            .upsert_work_binding(&WorkBinding {
-                work_uid: record.work_uid,
-                backend: "github".into(),
-                repository: repo.into(),
-                remote_node_id: Some(node_id.clone()),
-                remote_number: Some(number),
-                remote_url: Some(url.clone()),
-                base_revision: record.revision_digest,
-            })
+            .insert_confirmed_binding(
+                &record.work_uid,
+                &papertiger_store::work_store::ConfirmedIssue {
+                    repository: repo,
+                    repository_id: 1,
+                    issue_id: 7000000000 + number,
+                    number,
+                    node_id: &node_id,
+                    url: &url,
+                },
+            )
             .unwrap();
         gh.state.lock().unwrap().issues.insert(
             number,
@@ -193,25 +198,10 @@ fn hostile_zero_lock_in_multiplayer_acceptance_suite() {
             },
         );
     }
-    let root_item = store.get_work_item_for_task(root).unwrap().unwrap();
-    let queued = store
-        .enqueue_sync_outbox(&papertiger_store::work_store::NewOutboxOp {
-            work_uid: root_item.work_uid,
-            backend: "github".into(),
-            repository: repo.into(),
-            op_kind: "create_issue".into(),
-            expected_revision: root_item.revision_digest,
-            payload_json: "{}".into(),
-        })
-        .unwrap();
     for _ in 0..2 {
         let report = sync_repository(&mut store, &onno, &gh, repo).unwrap();
         assert_eq!(report.observations_updated, 10);
-        assert_eq!(report.conflicts_detected, 0);
-        assert_eq!(
-            store.list_pending_outbox("github", repo).unwrap(),
-            std::slice::from_ref(&queued)
-        );
+        assert_eq!(store.list_work_conflicts(false).unwrap().len(), 10);
     }
     // Verify ZERO Papertiger markup, handles, or private notes leaked to any GitHub issue!
     {
@@ -235,6 +225,8 @@ fn hostile_zero_lock_in_multiplayer_acceptance_suite() {
         // External PR + Maya acceptance edit on issue #2
         let i2 = st.issues.get_mut(&2).unwrap();
         i2.linked_prs.push(ObservedPr {
+            detail_confirmed: true,
+            merged_at: None,
             number: 105,
             url: format!("https://github.com/{repo}/pull/105"),
             state: "OPEN".into(),
@@ -341,9 +333,6 @@ fn hostile_zero_lock_in_multiplayer_acceptance_suite() {
     assert!(!inbox.conflicts.is_empty(), "conflicts surfaced in inbox");
 
     // Verify unresolved proof-invalidating conflict on issue #3 BLOCKS `task_finish`!
-    store
-        .task_start(&onno, public_children[1], None, false)
-        .unwrap();
     let finish_err = store
         .task_finish(
             &onno,
@@ -397,11 +386,6 @@ fn leak_guard_refuses_private_handle_or_path_before_share() {
         .unwrap();
 
     let err = store.build_contract_from_task(seq).unwrap_err();
-    assert!(
-        store
-            .list_pending_outbox("github", "org/repo")
-            .unwrap()
-            .is_empty()
-    );
+    assert!(store.get_work_item_for_task(seq).unwrap().is_none());
     assert_eq!(err.code, ErrorCode::LeakRefused);
 }

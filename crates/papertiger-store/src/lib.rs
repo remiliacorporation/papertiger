@@ -36,7 +36,7 @@ impl Store {
                 "no Papertiger authority found at {}",
                 path.display()
             ))
-            .with_hint("run `papertiger init` at the project root or pass --project-root <dir>"));
+            .with_hint("check `papertiger route show`; restore missing history, or use `init` only for a new project"));
         }
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let conn = Connection::open_with_flags(&path, flags).map_err(map_sql_err)?;
@@ -57,7 +57,7 @@ impl Store {
                 "no Papertiger authority found at {}",
                 path.display()
             ))
-            .with_hint("run `papertiger init` at the project root or pass --project-root <dir>"));
+            .with_hint("check `papertiger route show`; restore missing history, or use `init` only for a new project"));
         }
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let conn = Connection::open_with_flags(&path, flags).map_err(map_sql_err)?;
@@ -70,24 +70,41 @@ impl Store {
         })
     }
 
-    /// Initialize a new authority or migrate an existing v14 authority to v15.
+    /// Only a new path can create a planner. Existing files must identify themselves.
     pub fn init(path: impl AsRef<Path>) -> PtResult<(Self, schema::InitOutcome)> {
-        let path = path.as_ref().to_path_buf();
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)?;
+        Self::initialize(path.as_ref(), None)
+    }
+    pub fn init_with_backup(
+        path: impl AsRef<Path>,
+        dest: &Path,
+    ) -> PtResult<(Self, schema::InitOutcome)> {
+        Self::initialize(path.as_ref(), Some(dest))
+    }
+    fn initialize(path: &Path, backup: Option<&Path>) -> PtResult<(Self, schema::InitOutcome)> {
+        let fresh = !path.try_exists()?;
+        if fresh {
+            if backup.is_some() {
+                return Err(PtError::authority_missing(
+                    "migration requires an existing planner",
+                ));
+            }
+            reject_sidecars(path)?;
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::File::create_new(path)?;
         }
-        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
-            | OpenFlags::SQLITE_OPEN_CREATE
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let conn = Connection::open_with_flags(&path, flags).map_err(map_sql_err)?;
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(map_sql_err)?;
         configure_connection(&conn, false)?;
-        let outcome = schema::init_or_migrate(&conn, &path)?;
+        let outcome = schema::init_or_migrate(&conn, path, fresh, backup)?;
         Ok((
             Self {
                 conn,
-                path,
+                path: path.to_owned(),
                 read_only: false,
             },
             outcome,
@@ -99,7 +116,7 @@ impl Store {
         let conn = Connection::open_in_memory().map_err(map_sql_err)?;
         configure_connection(&conn, false)?;
         let path = PathBuf::from(":memory:");
-        let _ = schema::init_or_migrate(&conn, &path)?;
+        let _ = schema::init_or_migrate(&conn, &path, true, None)?;
         Ok(Self {
             conn,
             path,
@@ -119,6 +136,7 @@ impl Store {
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let conn = Connection::open_with_flags(&path, flags).map_err(map_sql_err)?;
         configure_connection(&conn, false)?;
+        validate_open(&conn, &path, false)?;
         Ok(Self {
             conn,
             path,
@@ -155,7 +173,25 @@ pub(crate) fn configure_connection(conn: &Connection, read_only: bool) -> PtResu
     Ok(())
 }
 
-fn validate_open(conn: &Connection, path: &Path, check_guards: bool) -> PtResult<()> {
+fn reject_sidecars(path: &Path) -> PtResult<()> {
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut sidecar = path.as_os_str().to_owned();
+        sidecar.push(suffix);
+        if path
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .ends_with(suffix)
+            || Path::new(&sidecar).try_exists()?
+            || Path::new(&sidecar).is_symlink()
+        {
+            return Err(PtError::invalid(
+                "refusing SQLite sidecar or destination with existing sidecars",
+            ));
+        }
+    }
+    Ok(())
+}
+fn authority_version(conn: &Connection, path: &Path) -> PtResult<i64> {
     let has_meta: bool = conn
         .query_row(
             "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='meta'",
@@ -168,10 +204,6 @@ fn validate_open(conn: &Connection, path: &Path, check_guards: bool) -> PtResult
     if !has_meta {
         return Err(PtError::schema_mismatch(format!(
             "{} is not a Papertiger authority (missing meta table)",
-            path.display()
-        ))
-        .with_hint(format!(
-            "run `papertiger --db {} init` only if creating a brand-new authority",
             path.display()
         )));
     }
@@ -202,15 +234,27 @@ fn validate_open(conn: &Connection, path: &Path, check_guards: bool) -> PtResult
         .as_deref()
         .and_then(|v| v.parse::<i64>().ok())
         .unwrap_or(0);
-    if version != SCHEMA_VERSION {
+    if !(14..=SCHEMA_VERSION).contains(&version) {
         return Err(PtError::schema_mismatch(format!(
-            "{} is schema v{version}, but this binary requires v{SCHEMA_VERSION}",
-            path.display()
-        ))
-        .with_hint(format!(
-            "back up first, then run `papertiger --db {} init` to migrate in place",
-            path.display()
+            "unsupported authority version {version}"
         )));
+    }
+    Ok(version)
+}
+fn migration_required(path: &Path, version: i64) -> PtError {
+    PtError::schema_mismatch(format!(
+        "{} is schema v{version}, but this binary requires v{SCHEMA_VERSION}",
+        path.display()
+    ))
+    .with_hint(format!(
+        r#"run `papertiger --db "{}" init --backup "<new-path>"` to migrate in place"#,
+        path.display()
+    ))
+}
+fn validate_open(conn: &Connection, path: &Path, check_guards: bool) -> PtResult<()> {
+    let version = authority_version(conn, path)?;
+    if version != SCHEMA_VERSION {
+        return Err(migration_required(path, version));
     }
     if check_guards {
         let drift = write_guard::check_drift(conn)?;

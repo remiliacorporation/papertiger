@@ -66,6 +66,17 @@ fn mcp_initialize_tools_and_resources_work_end_to_end() {
         serde_json::from_str(&handle_raw_message(&ctx, &list_req).unwrap()).unwrap();
     assert_eq!(list_res["result"]["tools"].as_array().unwrap().len(), 9);
 
+    let sync = list_res["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "pt_sync")
+        .unwrap();
+    assert_eq!(
+        sync["inputSchema"]["properties"]["recover"]["type"],
+        "boolean"
+    );
+
     // 4. Create -> Claim -> Note -> Finish via stdio loop
     let script = [
         json!({

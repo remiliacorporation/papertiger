@@ -234,12 +234,12 @@ fn handle_tools_list() -> Value {
             },
             {
                 "name": "pt_sync",
-                "description": "Pull GitHub observations only (default) or list local conflicts. Sharing is disabled.",
+                "description": "Pull GitHub observations only (default) or list local conflicts. Local recover revokes approvals; sharing is disabled.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "action": { "type": "string", "enum": ["sync", "conflicts"], "default":"sync" },
-                        "repo": { "type": "string" }
+                        "repo": { "type": "string" }, "recover":{"type":"boolean"}
                     },"additionalProperties":false
                 }
             }
@@ -397,6 +397,8 @@ fn dispatch_tool(ctx: &AppContext, name: &str, args: &Value) -> PtResult<String>
                 action: Action,
                 #[serde(default)]
                 repo: Option<String>,
+                #[serde(default)]
+                recover: bool,
             }
             #[derive(Default, serde::Deserialize)]
             #[serde(rename_all = "snake_case")]
@@ -408,9 +410,19 @@ fn dispatch_tool(ctx: &AppContext, name: &str, args: &Value) -> PtResult<String>
             if !args.is_object() || args.get("repo").is_some_and(|v| !v.is_string()) {
                 return Err(PtError::invalid("invalid pt_sync arguments"));
             }
-            let Args { action, repo } = serde_json::from_value(args.clone())
+            let Args {
+                action,
+                repo,
+                recover,
+            } = serde_json::from_value(args.clone())
                 .map_err(|_| PtError::invalid("pt_sync accepts sync (pull only) or conflicts"))?;
             match action {
+                Action::Sync if recover && repo.is_none() => Command::RecoverSync,
+                _ if recover => {
+                    return Err(PtError::invalid(
+                        "recover is local-only and mutually exclusive",
+                    ));
+                }
                 Action::Conflicts if repo.is_none() => Command::Conflicts {
                     include_resolved: false,
                 },

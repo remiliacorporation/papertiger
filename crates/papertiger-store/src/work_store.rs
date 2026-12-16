@@ -1,14 +1,14 @@
 //! Persistent multiplayer work contracts, bindings, base revisions, remote observations,
 //! conflicts and inert legacy outbox.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 
 use papertiger_core::{
     AcceptanceCriterion, PtError, PtResult, SessionInfo, VerificationSpec, WorkBinding,
-    WorkConflict, WorkContract, WorkObservation, WorkRevision, new_uuid_v7, now_rfc3339,
+    WorkConflict, WorkContract, WorkObservation, new_uuid_v7, now_rfc3339,
     work::WORK_CONTRACT_SCHEMA,
 };
-use rusqlite::{OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 use crate::mutate::{append_event, load_task_core, upsert_session};
@@ -26,31 +26,14 @@ pub struct WorkItemRecord {
     pub revision_digest: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SyncOutboxEntry {
-    pub operation_id: String,
-    pub work_uid: String,
-    pub backend: String,
-    pub repository: String,
-    pub op_kind: String,
-    pub expected_revision: String,
-    pub payload_json: String,
-    pub state: String,
-    pub attempts: i64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub remote_receipt: Option<String>,
-    pub created_at: String,
-    pub updated_at: String,
-}
-
-#[derive(Debug, Clone)]
-pub struct NewOutboxOp {
-    pub work_uid: String,
-    pub backend: String,
-    pub repository: String,
-    pub op_kind: String,
-    pub expected_revision: String,
-    pub payload_json: String,
+/// A verified issue, not an upsert key. Only the store allocates binding IDs.
+pub struct ConfirmedIssue<'a> {
+    pub repository: &'a str,
+    pub repository_id: i64,
+    pub issue_id: i64,
+    pub number: i64,
+    pub node_id: &'a str,
+    pub url: &'a str,
 }
 
 impl Store {
@@ -247,14 +230,7 @@ impl Store {
 
         tx.execute(
             "INSERT INTO work_items (work_uid, authority_kind, title, contract_json, definition_digest, acceptance_digest, revision_digest, created_at, updated_at)
-             VALUES (?1,'github',?2,?3,?4,?5,?6,?7,?7)
-             ON CONFLICT(work_uid) DO UPDATE SET
-                title = excluded.title,
-                contract_json = excluded.contract_json,
-                definition_digest = excluded.definition_digest,
-                acceptance_digest = excluded.acceptance_digest,
-                revision_digest = excluded.revision_digest,
-                updated_at = excluded.updated_at",
+             VALUES (?1,'github',?2,?3,?4,?5,?6,?7,?7)",
             params![
                 contract.uid,
                 contract.title,
@@ -268,13 +244,13 @@ impl Store {
         .map_err(map_sql_err)?;
 
         tx.execute(
-            "INSERT OR IGNORE INTO task_work_bindings (task_id, work_uid, bound_at) VALUES (?1,?2,?3)",
+            "INSERT INTO task_work_bindings (task_id, work_uid, bound_at) VALUES (?1,?2,?3)",
             params![cur.task_id, contract.uid, now],
         )
         .map_err(map_sql_err)?;
 
         tx.execute(
-            "INSERT OR IGNORE INTO work_revisions (revision_digest, work_uid, contract_json, source, observed_at)
+            "INSERT INTO work_revisions (revision_digest, work_uid, contract_json, source, observed_at)
              VALUES (?1,?2,?3,'local',?4)",
             params![rev_dig, contract.uid, contract_json, now],
         )
@@ -393,160 +369,6 @@ impl Store {
         }
     }
 
-    pub fn update_work_item_contract(&mut self, contract: &WorkContract) -> PtResult<()> {
-        self.ensure_work_writable()?;
-        contract.validate_public()?;
-        let def_dig = contract.definition_digest();
-        let acc_dig = contract.acceptance_digest();
-        let rev_dig = contract.revision_digest();
-        let json = serde_json::to_string(contract)?;
-        let now = now_rfc3339();
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(map_sql_err)?;
-        tx.execute(
-            "UPDATE work_items SET title=?1, contract_json=?2, definition_digest=?3, acceptance_digest=?4, revision_digest=?5, updated_at=?6
-             WHERE work_uid=?7",
-            params![contract.title, json, def_dig, acc_dig, rev_dig, now, contract.uid],
-        )
-        .map_err(map_sql_err)?;
-        tx.commit().map_err(map_sql_err)?;
-        Ok(())
-    }
-
-    pub fn upsert_work_binding(&mut self, binding: &WorkBinding) -> PtResult<()> {
-        self.ensure_work_writable()?;
-        let now = now_rfc3339();
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(map_sql_err)?;
-        tx.execute(
-            "INSERT INTO work_bindings (work_uid, backend, repository, remote_node_id, remote_number, remote_url, base_revision, updated_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
-             ON CONFLICT(work_uid, backend, repository) DO UPDATE SET
-                remote_node_id = COALESCE(excluded.remote_node_id, work_bindings.remote_node_id),
-                remote_number = COALESCE(excluded.remote_number, work_bindings.remote_number),
-                remote_url = COALESCE(excluded.remote_url, work_bindings.remote_url),
-                base_revision = excluded.base_revision,
-                updated_at = excluded.updated_at",
-            params![
-                binding.work_uid,
-                binding.backend,
-                binding.repository,
-                binding.remote_node_id,
-                binding.remote_number,
-                binding.remote_url,
-                binding.base_revision,
-                now,
-            ],
-        )
-        .map_err(map_sql_err)?;
-        tx.commit().map_err(map_sql_err)?;
-        Ok(())
-    }
-
-    pub fn get_work_binding(
-        &self,
-        work_uid: &str,
-        backend: &str,
-        repository: &str,
-    ) -> PtResult<Option<WorkBinding>> {
-        self.conn
-            .prepare_cached(
-                "SELECT work_uid, backend, repository, remote_node_id, remote_number, remote_url, base_revision
-                 FROM work_bindings WHERE work_uid=?1 AND backend=?2 AND repository=?3",
-            )
-            .map_err(map_sql_err)?
-            .query_row(params![work_uid, backend, repository], |r| {
-                Ok(WorkBinding {
-                    work_uid: r.get(0)?,
-                    backend: r.get(1)?,
-                    repository: r.get(2)?,
-                    remote_node_id: r.get(3)?,
-                    remote_number: r.get(4)?,
-                    remote_url: r.get(5)?,
-                    base_revision: r.get(6)?,
-                })
-            })
-            .optional()
-            .map_err(map_sql_err)
-    }
-
-    pub fn list_work_bindings(
-        &self,
-        backend: &str,
-        repository: &str,
-    ) -> PtResult<Vec<WorkBinding>> {
-        let mut stmt = self
-            .conn
-            .prepare_cached(
-                "SELECT work_uid, backend, repository, remote_node_id, remote_number, remote_url, base_revision
-                 FROM work_bindings WHERE backend=?1 AND repository=?2 ORDER BY COALESCE(remote_number, 999999999) ASC",
-            )
-            .map_err(map_sql_err)?;
-        let rows = stmt
-            .query_map(params![backend, repository], |r| {
-                Ok(WorkBinding {
-                    work_uid: r.get(0)?,
-                    backend: r.get(1)?,
-                    repository: r.get(2)?,
-                    remote_node_id: r.get(3)?,
-                    remote_number: r.get(4)?,
-                    remote_url: r.get(5)?,
-                    base_revision: r.get(6)?,
-                })
-            })
-            .map_err(map_sql_err)?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(map_sql_err)
-    }
-
-    pub fn find_binding_by_remote_number(
-        &self,
-        backend: &str,
-        repository: &str,
-        remote_number: i64,
-    ) -> PtResult<Option<WorkBinding>> {
-        self.conn
-            .prepare_cached(
-                "SELECT work_uid, backend, repository, remote_node_id, remote_number, remote_url, base_revision
-                 FROM work_bindings WHERE backend=?1 AND repository=?2 AND remote_number=?3 LIMIT 1",
-            )
-            .map_err(map_sql_err)?
-            .query_row(params![backend, repository, remote_number], |r| {
-                Ok(WorkBinding {
-                    work_uid: r.get(0)?,
-                    backend: r.get(1)?,
-                    repository: r.get(2)?,
-                    remote_node_id: r.get(3)?,
-                    remote_number: r.get(4)?,
-                    remote_url: r.get(5)?,
-                    base_revision: r.get(6)?,
-                })
-            })
-            .optional()
-            .map_err(map_sql_err)
-    }
-
-    pub fn save_work_revision(&mut self, rev: &WorkRevision) -> PtResult<()> {
-        self.ensure_work_writable()?;
-        let json = serde_json::to_string(&rev.contract)?;
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(map_sql_err)?;
-        tx.execute(
-            "INSERT OR IGNORE INTO work_revisions (revision_digest, work_uid, contract_json, source, observed_at)
-             VALUES (?1,?2,?3,?4,?5)",
-            params![rev.revision_digest, rev.work_uid, json, rev.source, rev.observed_at],
-        )
-        .map_err(map_sql_err)?;
-        tx.commit().map_err(map_sql_err)?;
-        Ok(())
-    }
-
     pub fn load_work_revision(
         &self,
         work_uid: &str,
@@ -567,172 +389,389 @@ impl Store {
         }
     }
 
-    pub fn save_work_observation(&mut self, obs: &WorkObservation) -> PtResult<()> {
-        self.ensure_work_writable()?;
-        let assignees = serde_json::to_string(&obs.assignees)?;
-        let labels = serde_json::to_string(&obs.labels)?;
-        let prs = serde_json::to_string(&obs.linked_prs)?;
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(map_sql_err)?;
-        tx.execute(
-            "INSERT INTO work_observations (work_uid, source, remote_state, assignees_json, labels_json, linked_prs_json, body_digest, structured_complete, observed_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
-             ON CONFLICT(work_uid) DO UPDATE SET
-                source = excluded.source,
-                remote_state = excluded.remote_state,
-                assignees_json = excluded.assignees_json,
-                labels_json = excluded.labels_json,
-                linked_prs_json = excluded.linked_prs_json,
-                body_digest = excluded.body_digest,
-                structured_complete = excluded.structured_complete,
-                observed_at = excluded.observed_at",
-            params![
-                obs.work_uid,
-                obs.source,
-                obs.remote_state,
-                assignees,
-                labels,
-                prs,
-                obs.body_digest,
-                i64::from(obs.structured_complete),
-                obs.observed_at
-            ],
-        )
-        .map_err(map_sql_err)?;
-        tx.commit().map_err(map_sql_err)?;
-        Ok(())
-    }
-
-    pub fn record_work_conflict(&mut self, conflict: &WorkConflict) -> PtResult<()> {
+    pub fn insert_confirmed_binding(
+        &mut self,
+        uid: &str,
+        issue: &ConfirmedIssue<'_>,
+    ) -> PtResult<i64> {
         self.ensure_work_writable()?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_sql_err)?;
-        tx.execute(
-            "INSERT OR IGNORE INTO work_conflicts (conflict_id, work_uid, field, base_value, local_value, remote_value, invalidates_proofs, resolution, detected_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
-            params![
-                conflict.conflict_id,
-                conflict.work_uid,
-                conflict.field,
-                conflict.base_value,
-                conflict.local_value,
-                conflict.remote_value,
-                i64::from(conflict.invalidates_proofs),
-                conflict.resolution,
-                conflict.detected_at,
-            ],
-        )
-        .map_err(map_sql_err)?;
+        if issue.url
+            != format!(
+                "https://github.com/{}/issues/{}",
+                issue.repository, issue.number
+            )
+            || issue.node_id.trim().is_empty()
+            || issue.number <= 0
+            || issue.issue_id <= 0
+            || issue.repository_id <= 0
+        {
+            return Err(PtError::invalid("invalid issue identity"));
+        }
+        if tx.query_row("SELECT EXISTS(SELECT 1 FROM work_bindings WHERE backend='github' AND
+            (remote_issue_id=?1 OR remote_node_id=?2 OR (repository=?3 AND (work_uid=?4 OR remote_number=?5 OR repository_id<>?6))
+             OR (repository_id=?6 AND repository<>?3)))",params![issue.issue_id,issue.node_id,issue.repository,uid,issue.number,issue.repository_id],|r|r.get::<_,bool>(0)).map_err(map_sql_err)? {
+            return Err(PtError::conflict("issue or repository identity already bound or disputed"));
+        }
+        let id=tx.query_row("INSERT INTO work_bindings(work_uid,backend,repository,repository_id,remote_issue_id,remote_node_id,remote_number,remote_url,identity_state,updated_at)
+            VALUES(?1,'github',?2,?3,?4,?5,?6,?7,'confirmed',?8) RETURNING binding_id",params![uid,issue.repository,issue.repository_id,issue.issue_id,issue.node_id,issue.number,issue.url,now_rfc3339()],|r|r.get(0)).map_err(map_sql_err)?;
+        refresh_work(&tx, uid)?;
         tx.commit().map_err(map_sql_err)?;
-        Ok(())
+        Ok(id)
     }
 
-    pub fn list_work_conflicts(&self, include_resolved: bool) -> PtResult<Vec<WorkConflict>> {
-        let sql = if include_resolved {
-            "SELECT conflict_id, work_uid, field, base_value, local_value, remote_value, invalidates_proofs, resolution, detected_at
-             FROM work_conflicts ORDER BY detected_at DESC"
-        } else {
-            "SELECT conflict_id, work_uid, field, base_value, local_value, remote_value, invalidates_proofs, resolution, detected_at
-             FROM work_conflicts WHERE resolution IS NULL ORDER BY detected_at DESC"
-        };
-        let mut stmt = self.conn.prepare(sql).map_err(map_sql_err)?;
-        let rows = stmt
-            .query_map([], |r| {
-                Ok(WorkConflict {
-                    conflict_id: r.get(0)?,
-                    work_uid: r.get(1)?,
-                    field: r.get(2)?,
-                    base_value: r.get(3)?,
-                    local_value: r.get(4)?,
-                    remote_value: r.get(5)?,
-                    invalidates_proofs: r.get::<_, i64>(6)? != 0,
-                    resolution: r.get(7)?,
-                    detected_at: r.get(8)?,
-                })
-            })
-            .map_err(map_sql_err)?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(map_sql_err)
+    pub fn binding_by_id(&self, id: i64) -> PtResult<Option<WorkBinding>> {
+        single_binding(&self.conn, "binding_id=?1", [id])
     }
 
-    pub fn enqueue_sync_outbox(&mut self, op: &NewOutboxOp) -> PtResult<SyncOutboxEntry> {
-        self.ensure_work_writable()?;
-        let now = now_rfc3339();
-        let operation_id = new_uuid_v7();
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(map_sql_err)?;
-        tx.execute(
-            "INSERT INTO sync_outbox (operation_id, work_uid, backend, repository, op_kind, expected_revision, payload_json, state, attempts, created_at, updated_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,'pending',0,?8,?8)",
-            params![
-                operation_id,
-                op.work_uid,
-                op.backend,
-                op.repository,
-                op.op_kind,
-                op.expected_revision,
-                op.payload_json,
-                now
-            ],
+    pub fn binding_by_issue_id(&self, backend: &str, id: i64) -> PtResult<Option<WorkBinding>> {
+        single_binding(
+            &self.conn,
+            "backend=?1 AND remote_issue_id=?2 AND identity_state='confirmed'",
+            params![backend, id],
         )
-        .map_err(map_sql_err)?;
-        tx.commit().map_err(map_sql_err)?;
-        Ok(SyncOutboxEntry {
-            operation_id,
-            work_uid: op.work_uid.clone(),
-            backend: op.backend.clone(),
-            repository: op.repository.clone(),
-            op_kind: op.op_kind.clone(),
-            expected_revision: op.expected_revision.clone(),
-            payload_json: op.payload_json.clone(),
-            state: "pending".to_owned(),
-            attempts: 0,
-            remote_receipt: None,
-            created_at: now.clone(),
-            updated_at: now,
-        })
     }
 
-    pub fn list_pending_outbox(
+    pub fn get_work_binding(
+        &self,
+        uid: &str,
+        backend: &str,
+        repository: &str,
+    ) -> PtResult<Option<WorkBinding>> {
+        single_binding(
+            &self.conn,
+            "work_uid=?1 AND backend=?2 AND repository=?3",
+            [uid, backend, repository],
+        )
+    }
+
+    pub fn find_binding_by_remote_number(
         &self,
         backend: &str,
         repository: &str,
-    ) -> PtResult<Vec<SyncOutboxEntry>> {
+        number: i64,
+    ) -> PtResult<Option<WorkBinding>> {
+        single_binding(
+            &self.conn,
+            "backend=?1 AND repository=?2 AND remote_number=?3",
+            params![backend, repository, number],
+        )
+    }
+
+    pub fn list_work_bindings(
+        &self,
+        backend: &str,
+        repository: &str,
+    ) -> PtResult<Vec<WorkBinding>> {
+        bindings(
+            &self.conn,
+            "backend=?1 AND repository=?2 ORDER BY binding_id",
+            [backend, repository],
+        )
+    }
+
+    pub fn list_work_conflicts(&self, include_resolved: bool) -> PtResult<Vec<WorkConflict>> {
         let mut stmt = self
             .conn
-            .prepare_cached(
-                "SELECT operation_id, work_uid, backend, repository, op_kind, expected_revision,
-                        payload_json, state, attempts, remote_receipt, created_at, updated_at
-                 FROM sync_outbox
-                 WHERE backend=?1 AND repository=?2 AND state IN ('pending','uncertain')
-                 ORDER BY created_at ASC",
+            .prepare(
+                "SELECT conflict_id,binding_id,work_uid,field,base_value,local_value,remote_value,
+                    invalidates_proofs,resolution,detected_at FROM visible_work_conflicts
+             WHERE ?1 OR resolution IS NULL ORDER BY detected_at DESC,conflict_id",
             )
             .map_err(map_sql_err)?;
-        let rows = stmt
-            .query_map(params![backend, repository], |r| {
-                Ok(SyncOutboxEntry {
-                    operation_id: r.get(0)?,
-                    work_uid: r.get(1)?,
-                    backend: r.get(2)?,
-                    repository: r.get(3)?,
-                    op_kind: r.get(4)?,
-                    expected_revision: r.get(5)?,
-                    payload_json: r.get(6)?,
-                    state: r.get(7)?,
-                    attempts: r.get(8)?,
-                    remote_receipt: r.get(9)?,
-                    created_at: r.get(10)?,
-                    updated_at: r.get(11)?,
-                })
+        stmt.query_map([include_resolved], |r| {
+            Ok(WorkConflict {
+                conflict_id: r.get(0)?,
+                binding_id: r.get(1)?,
+                work_uid: r.get(2)?,
+                field: r.get(3)?,
+                base_value: r.get(4)?,
+                local_value: r.get(5)?,
+                remote_value: r.get(6)?,
+                invalidates_proofs: r.get(7)?,
+                resolution: r.get(8)?,
+                detected_at: r.get(9)?,
             })
-            .map_err(map_sql_err)?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .map_err(map_sql_err)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(map_sql_err)
+    }
+
+    pub fn legacy_hold_count(&self) -> PtResult<i64> {
+        self.conn
+            .query_row(
+                "SELECT count(*) FROM work_legacy WHERE reviewed_at IS NULL",
+                [],
+                |r| r.get(0),
+            )
             .map_err(map_sql_err)
     }
+
+    /// Observations and structural holds become visible together. A pull cannot resolve a dispute.
+    pub fn record_observation(
+        &mut self,
+        b: &WorkBinding,
+        obs: &WorkObservation,
+        holds: &[&str],
+    ) -> PtResult<()> {
+        self.ensure_work_writable()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        check_binding(&tx, b)?;
+        if obs.binding_id != b.binding_id || obs.source != b.backend {
+            return Err(PtError::invalid("wrong observation target"));
+        }
+        let reviews = obs
+            .linked_prs
+            .iter()
+            .filter(|pr| pr.is_reviewable())
+            .count();
+        let sql="INSERT INTO work_observations(
+                binding_id,source,remote_state,state_reason,assignees_json,labels_json,linked_prs_json,
+                body_digest,structured_complete,observed_at,raw_title,raw_body,updated_remote_at,
+                remote_digest,dialect,coverage_json,relations_json,reviewable_pr_count,blocking_count)
+            VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)
+            ON CONFLICT(binding_id) DO UPDATE SET
+                remote_state=excluded.remote_state,state_reason=excluded.state_reason,
+                assignees_json=excluded.assignees_json,labels_json=excluded.labels_json,
+                linked_prs_json=excluded.linked_prs_json,body_digest=excluded.body_digest,
+                structured_complete=excluded.structured_complete,observed_at=excluded.observed_at,
+                raw_title=excluded.raw_title,raw_body=excluded.raw_body,
+                updated_remote_at=excluded.updated_remote_at,remote_digest=excluded.remote_digest,
+                dialect=excluded.dialect,coverage_json=excluded.coverage_json,relations_json=excluded.relations_json,
+                reviewable_pr_count=excluded.reviewable_pr_count,
+                blocking_count=excluded.blocking_count,last_error=NULL";
+        tx.execute(
+            sql,
+            params![
+                obs.binding_id,
+                obs.source,
+                obs.remote_state,
+                obs.state_reason,
+                serde_json::to_string(&obs.assignees)?,
+                serde_json::to_string(&obs.labels)?,
+                serde_json::to_string(&obs.linked_prs)?,
+                obs.body_digest,
+                obs.structured_complete,
+                obs.observed_at,
+                obs.raw_title,
+                obs.raw_body,
+                obs.updated_remote_at,
+                obs.remote_digest,
+                obs.dialect,
+                obs.coverage.to_string(),
+                obs.relations.to_string(),
+                reviews as i64,
+                obs.blocking_count as i64
+            ],
+        )
+        .map_err(map_sql_err)?;
+        for field in holds {
+            tx.execute("INSERT INTO work_conflicts(conflict_id,binding_id,work_uid,field,base_value,local_value,remote_value,invalidates_proofs,detected_at,generation,status,fingerprint)
+                VALUES (?1,?2,?3,?4,'null','null',?5,1,?6,?7,'open',?8)
+                ON CONFLICT(binding_id,field) WHERE resolution IS NULL DO UPDATE SET remote_value=excluded.remote_value,fingerprint=excluded.fingerprint,detected_at=excluded.detected_at WHERE fingerprint<>excluded.fingerprint",
+                params![new_uuid_v7(),b.binding_id,b.work_uid,field,serde_json::json!({"structural":field,"digest":obs.remote_digest}).to_string(),obs.observed_at,b.generation,obs.remote_digest]).map_err(map_sql_err)?;
+        }
+        tx.execute(
+            "UPDATE work_bindings SET generation=generation+1 WHERE binding_id=?1",
+            [b.binding_id],
+        )
+        .map_err(map_sql_err)?;
+        refresh_work(&tx, &b.work_uid)?;
+        tx.commit().map_err(map_sql_err)
+    }
+
+    pub fn mark_observation_stale(&mut self, b: &WorkBinding) -> PtResult<()> {
+        self.ensure_work_writable()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        check_binding(&tx, b)?;
+        tx.execute("UPDATE work_observations SET last_error='refresh failed',reviewable_pr_count=0,blocking_count=max(1,blocking_count) WHERE binding_id=?1",[b.binding_id]).map_err(map_sql_err)?;
+        tx.execute(
+            "UPDATE work_bindings SET generation=generation+1 WHERE binding_id=?1",
+            [b.binding_id],
+        )
+        .map_err(map_sql_err)?;
+        refresh_work(&tx, &b.work_uid)?;
+        tx.commit().map_err(map_sql_err)
+    }
+
+    pub fn restore_required(&self) -> PtResult<bool> {
+        self.conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM meta WHERE key='sync_restore_required')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(map_sql_err)
+    }
+
+    pub fn require_publication_enabled(&self) -> PtResult<()> {
+        if self.restore_required()? {
+            return Err(PtError::conflict(
+                "restore requires local sync --recover before publication",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Local recovery never sends. A create pending in a copy might have been sent by the original.
+    pub fn recover_sync(&mut self) -> PtResult<usize> {
+        self.ensure_work_writable()?;
+        let _lock = self.lock_sync()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        tx.execute("DELETE FROM sync_drainer", [])
+            .map_err(map_sql_err)?;
+        let count = tx
+            .execute(
+                "UPDATE sync_outbox SET state=CASE WHEN op_kind='create_issue' OR state='sending'
+                THEN 'uncertain' ELSE 'quarantined' END,
+                last_error='restored: verify remote before review',updated_at=?1
+             WHERE state IN ('sending','pending','deferred','blocked')",
+                [now_rfc3339()],
+            )
+            .map_err(map_sql_err)?;
+        tx.execute_batch("UPDATE work_bindings SET generation=generation+1;
+            UPDATE work_observations SET reviewable_pr_count=0,last_error='restored: refresh required',blocking_count=max(1,blocking_count);
+            UPDATE work_items SET public_generation=public_generation+1,publication_state=CASE WHEN publication_state='revoked' THEN 'revoked' ELSE 'unreviewed' END;").map_err(map_sql_err)?;
+        let uids = tx
+            .prepare("SELECT work_uid FROM work_items")
+            .map_err(map_sql_err)?
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(map_sql_err)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(map_sql_err)?;
+        for uid in uids {
+            refresh_work(&tx, &uid)?;
+        }
+        tx.execute("DELETE FROM meta WHERE key='sync_restore_required'", [])
+            .map_err(map_sql_err)?;
+        tx.commit().map_err(map_sql_err)?;
+        Ok(count)
+    }
+    pub(crate) fn lock_sync(&self) -> PtResult<Option<std::fs::File>> {
+        if self.path == std::path::Path::new(":memory:") {
+            return Ok(None);
+        }
+        let mut path = self.path.canonicalize()?.into_os_string();
+        path.push(".sync.lock");
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        file.try_lock()
+            .map_err(|e| PtError::busy(format!("exclusive sync lock unavailable: {e}")))?;
+        Ok(Some(file))
+    }
+}
+
+fn row_to_binding(r: &rusqlite::Row<'_>) -> rusqlite::Result<WorkBinding> {
+    use papertiger_core::{BodyMode, IdentityState};
+    Ok(WorkBinding {
+        binding_id: r.get(0)?,
+        work_uid: r.get(1)?,
+        backend: r.get(2)?,
+        repository: r.get(3)?,
+        repository_id: r.get(4)?,
+        remote_issue_id: r.get(5)?,
+        remote_node_id: r.get(6)?,
+        remote_number: r.get(7)?,
+        remote_url: r.get(8)?,
+        base_revision: r.get(9)?,
+        generation: r.get(10)?,
+        identity_state: match r.get::<_, String>(11)?.as_str() {
+            "confirmed" => IdentityState::Confirmed,
+            "pending" => IdentityState::Pending,
+            "legacy" => IdentityState::Legacy,
+            "ambiguous" => IdentityState::Ambiguous,
+            _ => return Err(rusqlite::Error::InvalidQuery),
+        },
+        body_mode: match r.get::<_, String>(12)?.as_str() {
+            "observe" => BodyMode::Observe,
+            "owned_plain" => BodyMode::OwnedPlain,
+            _ => return Err(rusqlite::Error::InvalidQuery),
+        },
+    })
+}
+fn bindings(
+    conn: &Connection,
+    filter: &str,
+    args: impl rusqlite::Params,
+) -> PtResult<Vec<WorkBinding>> {
+    let sql = format!(
+        "SELECT binding_id,work_uid,backend,repository,repository_id,remote_issue_id,
+        remote_node_id,remote_number,remote_url,base_revision,generation,identity_state,body_mode
+        FROM work_bindings WHERE {filter}"
+    );
+    conn.prepare_cached(&sql)
+        .map_err(map_sql_err)?
+        .query_map(args, row_to_binding)
+        .map_err(map_sql_err)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(map_sql_err)
+}
+fn single_binding(
+    conn: &Connection,
+    filter: &str,
+    args: impl rusqlite::Params,
+) -> PtResult<Option<WorkBinding>> {
+    let mut found = bindings(conn, filter, args)?;
+    if found.len() > 1
+        || found
+            .first()
+            .is_some_and(|b| b.identity_state == papertiger_core::IdentityState::Ambiguous)
+    {
+        return Err(PtError::conflict(
+            "ambiguous work identity; review required",
+        ));
+    }
+    Ok(found.pop())
+}
+fn check_binding(tx: &Connection, b: &WorkBinding) -> PtResult<()> {
+    if b.identity_state != papertiger_core::IdentityState::Confirmed
+        || single_binding(tx, "binding_id=?1", [b.binding_id])?.as_ref() != Some(b)
+    {
+        return Err(PtError::stale("binding changed during observation"));
+    }
+    Ok(())
+}
+fn refresh_work(conn: &Connection, uid: &str) -> PtResult<()> {
+    let count=conn.execute("UPDATE work_items SET hold_count=
+        (SELECT count(*) FROM work_legacy WHERE work_uid=?1 AND reviewed_at IS NULL)+
+        (SELECT count(*) FROM sync_outbox WHERE work_uid=?1 AND state IN ('uncertain','received','sending'))+
+        (SELECT count(*) FROM work_conflicts WHERE work_uid=?1 AND resolution IS NULL AND invalidates_proofs=1)+
+        (SELECT coalesce(sum(coalesce(o.blocking_count,1)),0) FROM work_bindings b LEFT JOIN work_observations o USING(binding_id) WHERE b.work_uid=?1 AND b.identity_state='confirmed')
+        WHERE work_uid=?1",[uid]).map_err(map_sql_err)?;
+    if count != 1 {
+        return Err(PtError::conflict("missing work item"));
+    }
+    let (task,parent)=conn.query_row("SELECT t.task_id,t.parent_id FROM tasks t JOIN task_work_bindings USING(task_id) WHERE work_uid=?1",[uid],|r|Ok((r.get(0)?,r.get(1)?))).map_err(map_sql_err)?;
+    let affected = crate::mutate::neighborhood_for_status_change(conn, task, parent)?;
+    crate::mutate::refresh_tasks_and_plans(conn, &affected, &[], &[])
+}
+pub(crate) fn refresh_held_tasks(conn: &Connection) -> PtResult<()> {
+    let mut affected = BTreeSet::new();
+    let mut stmt=conn.prepare("SELECT t.task_id,t.parent_id FROM tasks t JOIN task_work_bindings USING(task_id) JOIN work_items USING(work_uid) WHERE hold_count>0").map_err(map_sql_err)?;
+    let mut rows = stmt.query([]).map_err(map_sql_err)?;
+    while let Some(row) = rows.next().map_err(map_sql_err)? {
+        affected.extend(crate::mutate::neighborhood_for_status_change(
+            conn,
+            row.get(0).map_err(map_sql_err)?,
+            row.get(1).map_err(map_sql_err)?,
+        )?);
+    }
+    crate::mutate::refresh_tasks_and_plans(conn, &affected, &[], &[])
 }

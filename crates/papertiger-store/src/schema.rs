@@ -1,4 +1,4 @@
-//! Schema v15 creation, lossless v14 -> v15 in-place migration, and derived projection rebuilds.
+//! Schema v16 creation, backed-up v14/v15 in-place migration, and derived projection rebuilds.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -21,10 +21,12 @@ pub enum InitOutcome {
         from: i64,
         to: i64,
         archived_mise_rows: usize,
+        archived_work_rows: i64,
+        backup: crate::query::BackupReceipt,
     },
 }
 
-const CORE_TABLES_DDL: &str = r#"
+pub(crate) const CORE_TABLES_DDL: &str = r#"
 CREATE TABLE meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -130,7 +132,7 @@ CREATE TABLE event_quarantines (
 );
 "#;
 
-const V15_ADDITIONS_DDL: &str = r#"
+pub(crate) const V15_ADDITIONS_DDL: &str = r#"
 CREATE TABLE IF NOT EXISTS event_commitments (
     event_id INTEGER PRIMARY KEY REFERENCES events(event_id),
     digest BLOB NOT NULL
@@ -324,96 +326,136 @@ CREATE INDEX IF NOT EXISTS idx_work_conflicts_open ON work_conflicts(work_uid) W
 CREATE INDEX IF NOT EXISTS idx_sync_outbox_pending ON sync_outbox(state, created_at) WHERE state = 'pending';
 "#;
 
-pub fn init_or_migrate(conn: &Connection, path: &Path) -> PtResult<InitOutcome> {
+const V16_DDL: &str = include_str!("v16.sql");
+
+pub(crate) fn init_or_migrate(
+    conn: &Connection,
+    path: &Path,
+    fresh: bool,
+    backup: Option<&Path>,
+) -> PtResult<InitOutcome> {
     write_guard::admit_connection(conn)?;
-
-    let has_meta: bool = conn
-        .query_row(
-            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='meta'",
-            [],
-            |_| Ok(true),
-        )
-        .optional()
-        .map_err(map_sql_err)?
-        .unwrap_or(false);
-
-    if !has_meta {
-        let foreign: Option<(String, String)> = conn
-            .query_row(
-                "SELECT type, name FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' LIMIT 1",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()
-            .map_err(map_sql_err)?;
-        if let Some((kind, name)) = foreign {
-            return Err(PtError::schema_mismatch(format!(
-                "refusing to initialize non-empty database {} without Papertiger metadata (found {kind} '{name}')",
-                path.display()
-            )));
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+        .map_err(map_sql_err)?;
+    let outcome = if fresh {
+        if tx
+            .query_row("SELECT count(*) FROM sqlite_schema", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .map_err(map_sql_err)?
+            != 0
+        {
+            return Err(PtError::schema_mismatch("expected a new, empty file"));
         }
-        let tx = conn.unchecked_transaction().map_err(map_sql_err)?;
         tx.execute_batch(CORE_TABLES_DDL).map_err(map_sql_err)?;
         tx.execute_batch(V15_ADDITIONS_DDL).map_err(map_sql_err)?;
+        upgrade_v15(&tx)?;
         write_guard::install(&tx)?;
         tx.execute(
-            "INSERT INTO meta (key, value) VALUES ('schema_version', ?1)",
-            params![SCHEMA_VERSION.to_string()],
+            "INSERT INTO meta(key,value) VALUES (?1,?2),('schema_version',?3)",
+            params![
+                AUTHORITY_IDENTITY_KEY,
+                AUTHORITY_IDENTITY,
+                SCHEMA_VERSION.to_string()
+            ],
         )
         .map_err(map_sql_err)?;
-        tx.execute(
-            "INSERT INTO meta (key, value) VALUES (?1, ?2)",
-            params![AUTHORITY_IDENTITY_KEY, AUTHORITY_IDENTITY],
-        )
-        .map_err(map_sql_err)?;
-        tx.commit().map_err(map_sql_err)?;
-        enable_wal(conn)?;
-        return Ok(InitOutcome::Created);
-    }
-
-    let identity: Option<String> = conn
-        .query_row(
-            "SELECT value FROM meta WHERE key=?1",
-            [AUTHORITY_IDENTITY_KEY],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(map_sql_err)?;
-    if identity.as_deref() != Some(AUTHORITY_IDENTITY) {
-        return Err(PtError::schema_mismatch(format!(
-            "{} is not a Papertiger planner authority",
-            path.display()
-        )));
-    }
-
-    let version: i64 = conn
-        .query_row(
-            "SELECT value FROM meta WHERE key='schema_version'",
-            [],
-            |r| r.get::<_, String>(0),
-        )
-        .map_err(map_sql_err)?
-        .parse::<i64>()
-        .map_err(|_| PtError::schema_mismatch("invalid schema_version in meta"))?;
-
-    if version == SCHEMA_VERSION {
-        enable_wal(conn)?;
-        return Ok(InitOutcome::Current);
-    }
-
-    if version != 14 {
-        return Err(PtError::schema_mismatch(format!(
-            "cannot migrate schema v{version} directly to v{SCHEMA_VERSION}; migrate to v14 with Papertiger 1.0 first"
-        )));
-    }
-
-    let archived_mise_rows = migrate_v14_to_v15(conn)?;
+        InitOutcome::Created
+    } else {
+        let version = crate::authority_version(&tx, path)?;
+        if version == SCHEMA_VERSION {
+            if backup.is_some() {
+                return Err(PtError::invalid(
+                    "init --backup requires v14 or v15; use backup for current authorities",
+                ));
+            }
+            crate::validate_open(&tx, path, true)?;
+            InitOutcome::Current
+        } else {
+            let dest = backup.ok_or_else(|| crate::migration_required(path, version))?;
+            if version == 15 && !write_guard::check_v15(&tx)?.is_clean() {
+                return Err(PtError::write_guard(
+                    "refusing migration with v15 guard drift",
+                ));
+            }
+            // No schema or data writes until the separate reader's copy has been verified.
+            let receipt = crate::Store::backup_existing(path, dest)?;
+            let archived_mise_rows = if version == 14 { upgrade_v14(&tx)? } else { 0 };
+            let archived_work_rows = upgrade_v15(&tx)?;
+            write_guard::install(&tx)?;
+            if version == 14 {
+                rebuild_commitments(&tx)?;
+                rebuild_all_projections(&tx)?;
+                rebuild_fts(&tx)?;
+            } else {
+                crate::work_store::refresh_held_tasks(&tx)?;
+            }
+            check_integrity(&tx)?;
+            crate::query::verify_chain(&tx)?;
+            if !write_guard::check_drift(&tx)?.is_clean() {
+                return Err(PtError::write_guard("migration guard verification failed"));
+            }
+            if tx
+                .execute(
+                    "UPDATE meta SET value=?1 WHERE key='schema_version'",
+                    params![SCHEMA_VERSION.to_string()],
+                )
+                .map_err(map_sql_err)?
+                != 1
+            {
+                return Err(PtError::schema_mismatch("missing schema version"));
+            }
+            InitOutcome::Migrated {
+                from: version,
+                to: SCHEMA_VERSION,
+                archived_mise_rows,
+                archived_work_rows,
+                backup: receipt,
+            }
+        }
+    };
+    tx.commit().map_err(map_sql_err)?;
     enable_wal(conn)?;
-    Ok(InitOutcome::Migrated {
-        from: 14,
-        to: SCHEMA_VERSION,
-        archived_mise_rows,
-    })
+    Ok(outcome)
+}
+
+pub(crate) fn check_integrity(conn: &Connection) -> PtResult<()> {
+    if conn
+        .query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))
+        .map_err(map_sql_err)?
+        != "ok"
+        || conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_check)",
+                [],
+                |r| r.get::<_, bool>(0),
+            )
+            .map_err(map_sql_err)?
+    {
+        return Err(PtError::schema_mismatch(
+            "database integrity or foreign key check failed",
+        ));
+    }
+    Ok(())
+}
+fn upgrade_v15(conn: &Connection) -> PtResult<i64> {
+    conn.execute_batch(V16_DDL).map_err(map_sql_err)?;
+    let (old, new): (i64, i64) = conn
+        .query_row(
+            "SELECT (SELECT count(*) FROM old_bindings)+(SELECT count(*) FROM old_observations)
+            +(SELECT count(*) FROM old_conflicts)+(SELECT count(*) FROM old_outbox),
+            (SELECT count(*) FROM work_legacy)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(map_sql_err)?;
+    if old != new {
+        return Err(PtError::schema_mismatch(
+            "work migration row count mismatch",
+        ));
+    }
+    conn.execute_batch("DROP TABLE old_outbox; DROP TABLE old_conflicts; DROP TABLE old_observations; DROP TABLE old_bindings;").map_err(map_sql_err)?;
+    Ok(new)
 }
 
 fn enable_wal(conn: &Connection) -> PtResult<()> {
@@ -421,9 +463,12 @@ fn enable_wal(conn: &Connection) -> PtResult<()> {
         .query_row("PRAGMA journal_mode", [], |r| r.get(0))
         .map_err(map_sql_err)?;
     if !matches!(mode.as_str(), "wal" | "memory") {
-        let _: String = conn
+        let actual: String = conn
             .query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))
             .map_err(map_sql_err)?;
+        if actual != "wal" {
+            return Err(PtError::invalid_state("could not enable SQLite WAL mode"));
+        }
     }
     Ok(())
 }
@@ -432,9 +477,7 @@ fn enable_wal(conn: &Connection) -> PtResult<()> {
 /// Preserves every historical row, archives any legacy Mise projections into `meta`,
 /// builds O(1) chained `event_commitments`, materializes `task_summary` + `plan_summary`,
 /// and builds dual FTS5 indexes (`task_fts` + `event_fts`).
-fn migrate_v14_to_v15(conn: &Connection) -> PtResult<usize> {
-    let tx = conn.unchecked_transaction().map_err(map_sql_err)?;
-
+fn upgrade_v14(tx: &Connection) -> PtResult<usize> {
     // Drop legacy v14 triggers before schema additions
     let old_triggers: Vec<String> = {
         let mut stmt = tx
@@ -488,7 +531,7 @@ fn migrate_v14_to_v15(conn: &Connection) -> PtResult<usize> {
         archived_mise_rows = rows_json.len();
         if archived_mise_rows > 0 {
             tx.execute(
-                "INSERT OR REPLACE INTO meta (key, value) VALUES ('legacy_mise_projections_v14', ?1)",
+                "INSERT INTO meta (key, value) VALUES ('legacy_mise_projections_v14', ?1)",
                 params![serde_json::Value::Array(rows_json).to_string()],
             )
             .map_err(map_sql_err)?;
@@ -500,21 +543,6 @@ fn migrate_v14_to_v15(conn: &Connection) -> PtResult<usize> {
     // Install v15 tables, FTS5 virtual tables, and indexes
     tx.execute_batch(V15_ADDITIONS_DDL).map_err(map_sql_err)?;
 
-    // Reinstall canonical view & FTS5-safe write guards
-    write_guard::install(&tx)?;
-
-    // Backfill chained commitments, materialized projections, and FTS5 indexes
-    rebuild_commitments(&tx)?;
-    rebuild_all_projections(&tx)?;
-    rebuild_fts(&tx)?;
-
-    tx.execute(
-        "UPDATE meta SET value=?1 WHERE key='schema_version'",
-        params![SCHEMA_VERSION.to_string()],
-    )
-    .map_err(map_sql_err)?;
-
-    tx.commit().map_err(map_sql_err)?;
     Ok(archived_mise_rows)
 }
 
@@ -648,6 +676,7 @@ pub fn rebuild_all_projections(conn: &Connection) -> PtResult<()> {
         status: TaskStatus,
         priority: Priority,
         pickup_session: Option<String>,
+        work_blockers: i64,
     }
 
     let mut tasks = Vec::new();
@@ -655,7 +684,7 @@ pub fn rebuild_all_projections(conn: &Connection) -> PtResult<()> {
     {
         let mut stmt = conn
             .prepare(
-                "SELECT task_id, plan_id, seq, parent_id, replacement_task_id, kind, status, priority, pickup_session FROM tasks",
+                "SELECT task_id, plan_id, seq, parent_id, replacement_task_id, kind, status, priority, pickup_session,coalesce((SELECT hold_count FROM task_work_bindings JOIN work_items USING(work_uid) WHERE task_id=tasks.task_id),0) FROM tasks",
             )
             .map_err(map_sql_err)?;
         let mut rows = stmt.query([]).map_err(map_sql_err)?;
@@ -675,6 +704,7 @@ pub fn rebuild_all_projections(conn: &Connection) -> PtResult<()> {
                 status: TaskStatus::parse(&status_s)?,
                 priority: Priority::parse(&prio_s)?,
                 pickup_session: r.get(8).map_err(map_sql_err)?,
+                work_blockers: r.get(9).map_err(map_sql_err)?,
             });
         }
     }
@@ -701,6 +731,9 @@ pub fn rebuild_all_projections(conn: &Connection) -> PtResult<()> {
                 return true;
             };
             let t = &tasks[idx];
+            if t.work_blockers > 0 {
+                return false;
+            }
             match t.status {
                 TaskStatus::Done => return true,
                 TaskStatus::Retired => {
@@ -763,6 +796,7 @@ pub fn rebuild_all_projections(conn: &Connection) -> PtResult<()> {
         if tasks[tidx].status.is_open()
             && open_children[tidx] == 0
             && external_blockers[tidx] == 0
+            && tasks[tidx].work_blockers == 0
             && open_deps[tidx] == 1
         {
             immediate_unlocks[didx] += 1;
@@ -831,8 +865,8 @@ pub fn rebuild_all_projections(conn: &Connection) -> PtResult<()> {
                     task_id, plan_id, seq, revision, last_event_id, last_note_id,
                     last_structural_event_id, open_children, total_children, open_deps,
                     external_blockers, open_gates, immediate_unlocks, readiness,
-                    priority_rank, claim_session, claim_expires_at, claim_epoch
-                ) VALUES (?1,?2,?3,1,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,NULL,0)",
+                    priority_rank, claim_session, claim_expires_at, claim_epoch,work_blockers
+                ) VALUES (?1,?2,?3,1,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,NULL,0,?16)",
             )
             .map_err(map_sql_err)?;
 
@@ -842,7 +876,7 @@ pub fn rebuild_all_projections(conn: &Connection) -> PtResult<()> {
                 3
             } else if open_children[i] > 0 {
                 2
-            } else if open_deps[i] > 0 || external_blockers[i] > 0 {
+            } else if open_deps[i] > 0 || external_blockers[i] > 0 || t.work_blockers > 0 {
                 1
             } else {
                 0
@@ -882,6 +916,7 @@ pub fn rebuild_all_projections(conn: &Connection) -> PtResult<()> {
                 readiness,
                 t.priority.rank(),
                 t.pickup_session,
+                t.work_blockers,
             ])
             .map_err(map_sql_err)?;
         }
