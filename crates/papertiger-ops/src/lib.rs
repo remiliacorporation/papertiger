@@ -15,3 +15,5 @@ pub use papertiger_store::mutate::{ClaimFilter, DecomposeNode, NewPlan, NewTask,
 pub use papertiger_store::query::{ListFilter, ListStatusFilter, LogFilter};
 pub use papertiger_store::search::SearchQuery;
 pub use session::{SessionOverrides, resolve_session};
+
+pub use papertiger_github::{IntakeReport, IntakeRequest};

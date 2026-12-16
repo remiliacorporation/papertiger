@@ -370,164 +370,11 @@ impl Store {
         input: &NewTask,
     ) -> PtResult<MutationReceipt> {
         self.ensure_writable()?;
-        let title = validate_title(&input.title)?;
-        if input.kind == TaskKind::Work {
-            return Err(PtError::invalid(
-                "legacy kind 'work' cannot be assigned to new tasks",
-            ));
-        }
-        let mut clean_tags = Vec::with_capacity(input.tags.len());
-        for t in &input.tags {
-            clean_tags.push(validate_tag(t)?);
-        }
-
-        let req_digest = input.request_id.as_ref().map(|_| {
-            sha256_hex(
-                serde_json::json!({
-                    "op": "task_add",
-                    "plan": input.plan,
-                    "parent": input.parent_seq,
-                    "title": title,
-                    "intent": input.intent,
-                    "kind": input.kind.as_str(),
-                    "priority": input.priority.as_str(),
-                    "tags": clean_tags,
-                    "needs": input.needs_seqs,
-                })
-                .to_string()
-                .as_bytes(),
-            )
-        });
-
-        let now = now_rfc3339();
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_sql_err)?;
-
-        if let (Some(rid), Some(dig)) = (&input.request_id, &req_digest)
-            && let Some(mut receipt) = check_idempotency(&tx, rid, dig)?
-        {
-            receipt.replayed = true;
-            return Ok(receipt);
-        }
-
-        upsert_session(&tx, session, &now)?;
-
-        // Resolve parent & plan
-        let (parent_id, parent_plan_id) = match input.parent_seq {
-            Some(pseq) => {
-                let (pid, plid): (i64, i64) = tx
-                    .prepare_cached("SELECT task_id, plan_id FROM tasks WHERE seq=?1")
-                    .map_err(map_sql_err)?
-                    .query_row([pseq], |r| Ok((r.get(0)?, r.get(1)?)))
-                    .optional()
-                    .map_err(map_sql_err)?
-                    .ok_or_else(|| PtError::not_found(format!("parent task #{pseq} not found")))?;
-                (Some(pid), Some(plid))
-            }
-            None => (None, None),
-        };
-
-        let (plan_id, plan_slug) = resolve_target_plan(&tx, input.plan.as_deref(), parent_plan_id)?;
-
-        // Resolve dependency IDs
-        let mut dep_ids = Vec::with_capacity(input.needs_seqs.len());
-        for &dseq in &input.needs_seqs {
-            let did: i64 = tx
-                .prepare_cached("SELECT task_id FROM tasks WHERE seq=?1")
-                .map_err(map_sql_err)?
-                .query_row([dseq], |r| r.get(0))
-                .optional()
-                .map_err(map_sql_err)?
-                .ok_or_else(|| PtError::not_found(format!("dependency task #{dseq} not found")))?;
-            dep_ids.push(did);
-        }
-
-        let seq: i64 = tx
-            .prepare_cached("SELECT COALESCE(MAX(seq), 0) + 1 FROM tasks")
-            .map_err(map_sql_err)?
-            .query_row([], |r| r.get(0))
-            .map_err(map_sql_err)?;
-
-        tx.execute(
-            "INSERT INTO tasks (seq, plan_id, parent_id, title, intent, kind, status, priority, created_at, updated_at)
-             VALUES (?1,?2,?3,?4,?5,?6,'proposed',?7,?8,?8)",
-            params![
-                seq,
-                plan_id,
-                parent_id,
-                title,
-                input.intent.trim(),
-                input.kind.as_str(),
-                input.priority.as_str(),
-                now
-            ],
-        )
-        .map_err(map_sql_err)?;
-        let task_id = tx.last_insert_rowid();
-
-        for tag in &clean_tags {
-            tx.execute(
-                "INSERT OR IGNORE INTO task_tags (task_id, tag) VALUES (?1, ?2)",
-                params![task_id, tag],
-            )
-            .map_err(map_sql_err)?;
-        }
-
-        for &did in &dep_ids {
-            tx.execute(
-                "INSERT OR IGNORE INTO deps (task_id, depends_on) VALUES (?1, ?2)",
-                params![task_id, did],
-            )
-            .map_err(map_sql_err)?;
-        }
-
-        let payload = serde_json::json!({
-            "title": title,
-            "kind": input.kind.as_str(),
-            "priority": input.priority.as_str(),
-            "parent": input.parent_seq,
-            "tags": clean_tags,
-            "needs": input.needs_seqs,
-        });
-        let event_id = append_event(
-            &tx,
-            &now,
-            &session.actor,
-            "task",
-            Some(task_id),
-            Some(&plan_slug),
-            Some(seq),
-            None,
-            "create",
-            None,
-            Some(&payload),
-        )?;
-
-        let mut affected = BTreeSet::new();
-        affected.insert(task_id);
-        if let Some(pid) = parent_id {
-            affected.insert(pid);
-        }
-        for &did in &dep_ids {
-            affected.insert(did);
-        }
-        refresh_tasks_and_plans(&tx, &affected, &[plan_id], &[task_id])?;
-
-        let receipt = MutationReceipt {
-            event_id,
-            seq: Some(seq),
-            handle: Some(input.kind.format_handle(seq)),
-            revision: Some(1),
-            claim_epoch: None,
-            plan: Some(plan_slug),
-            detail: Some(title),
-            replayed: false,
-        };
-        if let (Some(rid), Some(dig)) = (&input.request_id, &req_digest) {
-            record_idempotency(&tx, rid, dig, &receipt, &now)?;
-        }
+        let receipt = add_task_in(&tx, session, input)?;
         tx.commit().map_err(map_sql_err)?;
         Ok(receipt)
     }
@@ -3793,4 +3640,165 @@ fn refresh_plan_summary(conn: &Connection, plan_id: i64) -> PtResult<()> {
     ])
     .map_err(map_sql_err)?;
     Ok(())
+}
+
+pub(crate) fn add_task_in(
+    tx: &Connection,
+    session: &SessionInfo,
+    input: &NewTask,
+) -> PtResult<MutationReceipt> {
+    let title = validate_title(&input.title)?;
+    if input.kind == TaskKind::Work {
+        return Err(PtError::invalid(
+            "legacy kind 'work' cannot be assigned to new tasks",
+        ));
+    }
+    let mut clean_tags = Vec::with_capacity(input.tags.len());
+    for t in &input.tags {
+        clean_tags.push(validate_tag(t)?);
+    }
+
+    let req_digest = input.request_id.as_ref().map(|_| {
+        sha256_hex(
+            serde_json::json!({
+                "op": "task_add",
+                "plan": input.plan,
+                "parent": input.parent_seq,
+                "title": title,
+                "intent": input.intent,
+                "kind": input.kind.as_str(),
+                "priority": input.priority.as_str(),
+                "tags": clean_tags,
+                "needs": input.needs_seqs,
+            })
+            .to_string()
+            .as_bytes(),
+        )
+    });
+
+    let now = now_rfc3339();
+    if let (Some(rid), Some(dig)) = (&input.request_id, &req_digest)
+        && let Some(mut receipt) = check_idempotency(tx, rid, dig)?
+    {
+        receipt.replayed = true;
+        return Ok(receipt);
+    }
+
+    upsert_session(tx, session, &now)?;
+
+    // Resolve parent & plan
+    let (parent_id, parent_plan_id) = match input.parent_seq {
+        Some(pseq) => {
+            let (pid, plid): (i64, i64) = tx
+                .prepare_cached("SELECT task_id, plan_id FROM tasks WHERE seq=?1")
+                .map_err(map_sql_err)?
+                .query_row([pseq], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()
+                .map_err(map_sql_err)?
+                .ok_or_else(|| PtError::not_found(format!("parent task #{pseq} not found")))?;
+            (Some(pid), Some(plid))
+        }
+        None => (None, None),
+    };
+
+    let (plan_id, plan_slug) = resolve_target_plan(tx, input.plan.as_deref(), parent_plan_id)?;
+
+    // Resolve dependency IDs
+    let mut dep_ids = Vec::with_capacity(input.needs_seqs.len());
+    for &dseq in &input.needs_seqs {
+        let did: i64 = tx
+            .prepare_cached("SELECT task_id FROM tasks WHERE seq=?1")
+            .map_err(map_sql_err)?
+            .query_row([dseq], |r| r.get(0))
+            .optional()
+            .map_err(map_sql_err)?
+            .ok_or_else(|| PtError::not_found(format!("dependency task #{dseq} not found")))?;
+        dep_ids.push(did);
+    }
+
+    let seq: i64 = tx
+        .prepare_cached("SELECT COALESCE(MAX(seq), 0) + 1 FROM tasks")
+        .map_err(map_sql_err)?
+        .query_row([], |r| r.get(0))
+        .map_err(map_sql_err)?;
+
+    tx.execute(
+            "INSERT INTO tasks (seq, plan_id, parent_id, title, intent, kind, status, priority, created_at, updated_at)
+             VALUES (?1,?2,?3,?4,?5,?6,'proposed',?7,?8,?8)",
+            params![
+                seq,
+                plan_id,
+                parent_id,
+                title,
+                input.intent.trim(),
+                input.kind.as_str(),
+                input.priority.as_str(),
+                now
+            ],
+        )
+        .map_err(map_sql_err)?;
+    let task_id = tx.last_insert_rowid();
+
+    for tag in &clean_tags {
+        tx.execute(
+            "INSERT OR IGNORE INTO task_tags (task_id, tag) VALUES (?1, ?2)",
+            params![task_id, tag],
+        )
+        .map_err(map_sql_err)?;
+    }
+
+    for &did in &dep_ids {
+        tx.execute(
+            "INSERT OR IGNORE INTO deps (task_id, depends_on) VALUES (?1, ?2)",
+            params![task_id, did],
+        )
+        .map_err(map_sql_err)?;
+    }
+
+    let payload = serde_json::json!({
+        "title": title,
+        "kind": input.kind.as_str(),
+        "priority": input.priority.as_str(),
+        "parent": input.parent_seq,
+        "tags": clean_tags,
+        "needs": input.needs_seqs,
+    });
+    let event_id = append_event(
+        tx,
+        &now,
+        &session.actor,
+        "task",
+        Some(task_id),
+        Some(&plan_slug),
+        Some(seq),
+        None,
+        "create",
+        None,
+        Some(&payload),
+    )?;
+
+    let mut affected = BTreeSet::new();
+    affected.insert(task_id);
+    if let Some(pid) = parent_id {
+        affected.insert(pid);
+    }
+    for &did in &dep_ids {
+        affected.insert(did);
+    }
+    refresh_tasks_and_plans(tx, &affected, &[plan_id], &[task_id])?;
+
+    let receipt = MutationReceipt {
+        event_id,
+        seq: Some(seq),
+        handle: Some(input.kind.format_handle(seq)),
+        revision: Some(1),
+        claim_epoch: None,
+        plan: Some(plan_slug),
+        detail: Some(title),
+        replayed: false,
+    };
+    if let (Some(rid), Some(dig)) = (&input.request_id, &req_digest) {
+        record_idempotency(tx, rid, dig, &receipt, &now)?;
+    }
+    Ok(receipt)
 }

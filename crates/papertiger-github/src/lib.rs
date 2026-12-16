@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+pub mod intake;
+pub use intake::{IntakeReport, IntakeRequest, intake};
 pub mod sync;
 pub mod transport;
 
@@ -7,4 +9,6 @@ pub mod transport;
 mod tests;
 
 pub use sync::{SyncReport, sync_repository};
-pub use transport::{GhCliTransport, GitHubTransport, RemoteIssueSnapshot};
+pub use transport::{
+    GhCliTransport, GhRunner, GitHubTransport, ProcessGh, RemoteIssueSnapshot, RepoInfo,
+};

@@ -1,193 +1,404 @@
-//! GitHub transport abstraction and native `gh` CLI adapter (zero HTTP/TLS crates).
-
-use std::process::Command;
-
-use papertiger_core::{PtError, PtResult, work::ObservedPr};
-use serde::{Deserialize, Serialize};
+//! GitHub.com REST reads via a bounded, typed command surface. No shell, prompts or writes.
+use papertiger_core::{
+    Coverage, IssueEdge, IssueKey, IssueState, PtError, PtResult, RepoRef, RepoSlug, parse_rfc3339,
+    work::ObservedPr,
+};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::Value;
+use std::{cell::RefCell, collections::BTreeMap, process::Command};
 
 pub const GITHUB_BACKEND: &str = "github";
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RepoInfo {
+    pub key: RepoRef,
+    pub default_branch: String,
+    pub visibility: String,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RemoteIssueSnapshot {
-    pub number: i64,
-    pub node_id: String,
-    pub url: String,
-    pub state: String,
+    pub key: IssueKey,
+    pub state: IssueState,
+    pub state_reason: Option<String>,
     pub title: String,
     pub body: Option<String>,
     pub updated_at: String,
-    #[serde(default)]
-    pub assignees: Vec<String>,
-    #[serde(default)]
-    pub labels: Vec<String>,
-    #[serde(default)]
-    pub linked_prs: Vec<ObservedPr>,
-    #[serde(default)]
-    pub blocked_by_numbers: Vec<i64>,
-    #[serde(default)]
-    pub sub_issue_numbers: Vec<i64>,
+    pub labels: Coverage<Vec<String>>,
+    pub assignees: Coverage<Vec<String>>,
+    pub linked_prs: Coverage<Vec<ObservedPr>>,
+    pub parent: Coverage<Option<IssueEdge>>,
+    pub sub_issues: Coverage<Vec<IssueEdge>>,
+    pub blocked_by: Coverage<Vec<IssueEdge>>,
 }
-
 pub trait GitHubTransport {
+    fn repository(&self, repo: &str) -> PtResult<RepoInfo>;
+    fn list_issues(&self, repo: &str, state: &str) -> PtResult<Vec<IssueKey>>;
     fn fetch_issue(&self, repo: &str, number: i64) -> PtResult<RemoteIssueSnapshot>;
 }
-
-/// Live GitHub adapter shelling directly to `gh` (argument vectors only, zero shell interpolation).
-pub struct GhCliTransport;
-
-impl GhCliTransport {
-    fn run_gh(args: &[&str]) -> PtResult<Vec<u8>> {
-        let output = Command::new("gh")
+pub trait GhRunner {
+    fn run(&self, args: &[&str], stdin: Option<&[u8]>) -> PtResult<Vec<u8>>;
+}
+#[derive(Default)]
+pub struct ProcessGh;
+impl GhRunner for ProcessGh {
+    fn run(&self, args: &[&str], stdin: Option<&[u8]>) -> PtResult<Vec<u8>> {
+        if stdin.is_some() {
+            return Err(PtError::invalid("GitHub writes disabled"));
+        }
+        let out = Command::new("gh")
             .args(args)
             .env("GH_PROMPT_DISABLED", "1")
             .output()
-            .map_err(|e| PtError::external(format!("failed to execute `gh`: {e}")))?;
-        if !output.status.success() {
-            return Err(PtError::external(format!(
-                "gh api failed: {}",
-                output.status
-            )));
+            .map_err(|e| PtError::external(format!("failed to run gh api: {e}")))?;
+        if !out.status.success() {
+            return Err(PtError::external(format!("gh api failed: {}", out.status)));
         }
-        Ok(output.stdout)
-    }
-
-    fn split_repo(repo: &str) -> PtResult<(&str, &str)> {
-        repo.split_once('/').ok_or_else(|| {
-            PtError::invalid(format!(
-                "GitHub repository must be 'owner/repo', got '{repo}'"
-            ))
-        })
+        Ok(out.stdout)
     }
 }
-
-impl GitHubTransport for GhCliTransport {
-    fn fetch_issue(&self, repo: &str, number: i64) -> PtResult<RemoteIssueSnapshot> {
-        let (owner, name) = Self::split_repo(repo)?;
-        let query = r#"
-query($owner: String!, $name: String!, $number: Int!) {
-  repository(owner: $owner, name: $name) {
-    issue(number: $number) {
-      number
-      id
-      url
-      state
-      title
-      body
-      updatedAt
-      assignees(first: 20) { nodes { login } }
-      labels(first: 20) { nodes { name } }
-      timelineItems(first: 20, itemTypes: [CROSS_REFERENCED_EVENT, CONNECTED_EVENT]) {
-        nodes {
-          __typename
-          ... on CrossReferencedEvent {
-            source {
-              ... on PullRequest {
-                number
-                url
-                state
-                isDraft
-                headRefOid
-                author { login }
-              }
-            }
-          }
-        }
-      }
+#[derive(Default)]
+pub struct GhCliTransport<R = ProcessGh> {
+    pub(crate) runner: R,
+    cache: RefCell<BTreeMap<String, RepoInfo>>,
+}
+pub(crate) fn malformed() -> PtError {
+    PtError::external("missing or malformed GitHub response field")
+}
+pub(crate) fn text<'a>(v: &'a Value, k: &str) -> PtResult<&'a str> {
+    v[k].as_str()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(malformed)
+}
+pub(crate) fn positive(v: &Value, k: &str) -> PtResult<i64> {
+    v[k].as_i64().filter(|n| *n > 0).ok_or_else(malformed)
+}
+pub(crate) fn nullable(v: &Value, k: &str) -> PtResult<Option<String>> {
+    match v.get(k) {
+        Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        _ => Err(malformed()),
     }
-  }
-}"#;
-        let num_str = number.to_string();
-        let out = Self::run_gh(&[
+}
+pub(crate) fn decode_body(v: &Value) -> PtResult<Option<String>> {
+    nullable(v, "body")
+}
+pub(crate) fn timestamp(v: &Value, k: &str) -> PtResult<String> {
+    let s = text(v, k)?;
+    parse_rfc3339(s).map_err(|_| malformed())?;
+    Ok(s.into())
+}
+pub(crate) fn sha(v: &Value, k: &str) -> PtResult<String> {
+    let s = text(v, k)?;
+    if s.len() != 40 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(malformed());
+    }
+    Ok(s.into())
+}
+fn state(v: &Value) -> PtResult<IssueState> {
+    match text(v, "state")? {
+        "open" => Ok(IssueState::Open),
+        "closed" => Ok(IssueState::Closed),
+        _ => Err(malformed()),
+    }
+}
+fn optional<T>(source: &str, result: PtResult<T>) -> Coverage<T> {
+    match result {
+        Ok(data) => Coverage::Complete(data),
+        Err(e) => Coverage::Unknown {
+            reason: format!("{source}: {}", e.code.as_str()),
+        },
+    }
+}
+fn names(v: &Value, key: &str, field: &str) -> Coverage<Vec<String>> {
+    optional(
+        key,
+        (|| {
+            let mut items = v[key]
+                .as_array()
+                .ok_or_else(malformed)?
+                .iter()
+                .map(|x| text(x, field).map(str::to_owned))
+                .collect::<PtResult<Vec<_>>>()?;
+            items.sort();
+            Ok(items)
+        })(),
+    )
+}
+fn repo_from(v: &Value) -> PtResult<&str> {
+    let slug = text(v, "repository_url")?
+        .strip_prefix("https://api.github.com/repos/")
+        .ok_or_else(malformed)?;
+    RepoSlug::parse(slug).map_err(|_| malformed())?;
+    Ok(slug)
+}
+fn issue_key(v: &Value, repo: &RepoRef) -> PtResult<IssueKey> {
+    if v.get("pull_request").is_some() || repo_from(v)? != repo.full_name {
+        return Err(PtError::external(
+            "not an issue in the requested repository",
+        ));
+    }
+    let key = IssueKey {
+        repository: repo.clone(),
+        number: positive(v, "number")?,
+        id: positive(v, "id")?,
+        node_id: text(v, "node_id")?.into(),
+        url: text(v, "html_url")?.into(),
+    };
+    key.validate()?;
+    Ok(key)
+}
+impl<R: GhRunner> GhCliTransport<R> {
+    pub fn new(runner: R) -> Self {
+        Self {
+            runner,
+            cache: RefCell::default(),
+        }
+    }
+    fn request<T: DeserializeOwned>(&self, path: &str, paged: bool) -> PtResult<T> {
+        let mut args = vec![
             "api",
             "--hostname",
             "github.com",
-            "graphql",
+            "--method",
+            "GET",
+            path,
             "-H",
-            "Accept: application/json",
-            "-f",
-            &format!("query={query}"),
-            "-f",
-            &format!("owner={owner}"),
-            "-f",
-            &format!("name={name}"),
-            "-F",
-            &format!("number={num_str}"),
-        ])?;
-        let v: serde_json::Value = serde_json::from_slice(&out)
-            .map_err(|_| PtError::external("invalid GitHub response"))?;
-        let issue = &v["data"]["repository"]["issue"];
-        if issue.is_null() {
-            return Err(PtError::not_found(format!(
-                "GitHub issue {repo}#{number} not found"
-            )));
+            "Accept: application/vnd.github+json",
+            "-H",
+            "X-GitHub-Api-Version: 2022-11-28",
+        ];
+        if paged {
+            args.extend(["--paginate", "--slurp"]);
         }
-
-        let assignees = issue["assignees"]["nodes"]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .filter_map(|n| n["login"].as_str().map(str::to_owned))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let labels = issue["labels"]["nodes"]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .filter_map(|n| n["name"].as_str().map(str::to_owned))
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        let mut linked_prs = Vec::new();
-        if let Some(items) = issue["timelineItems"]["nodes"].as_array() {
-            for item in items {
-                let src = &item["source"];
-                if let (Some(pr_num), Some(pr_url)) = (src["number"].as_i64(), src["url"].as_str())
-                {
-                    linked_prs.push(ObservedPr {
-                        detail_confirmed: false,
-                        merged_at: None,
-                        number: pr_num,
-                        url: pr_url.to_owned(),
-                        state: src["state"].as_str().unwrap_or("UNKNOWN").to_owned(),
-                        is_draft: src["isDraft"].as_bool().unwrap_or(true),
-                        head_oid: src["headRefOid"].as_str().map(str::to_owned),
-                        checks_state: None,
-                        author: src["author"]["login"].as_str().map(str::to_owned),
-                    });
-                }
-            }
+        let bytes = self
+            .runner
+            .run(&args, None)
+            .map_err(|e| PtError::external(format!("GET {path}: {}", e.message)))?;
+        serde_json::from_slice(&bytes)
+            .map_err(|_| PtError::external(format!("invalid JSON from GET {path}")))
+    }
+    pub(crate) fn get<T: DeserializeOwned>(&self, path: &str) -> PtResult<T> {
+        self.request(path, false)
+    }
+    pub(crate) fn pages<T: DeserializeOwned>(&self, path: &str) -> PtResult<Vec<T>> {
+        let sep = if path.contains('?') { '&' } else { '?' };
+        let pages: Vec<T> = self.request(&format!("{path}{sep}per_page=100"), true)?;
+        if pages.is_empty() {
+            return Err(PtError::external(format!("missing pages at {path}")));
         }
-
-        Ok(RemoteIssueSnapshot {
-            number: issue["number"].as_i64().unwrap_or(number),
-            node_id: issue["id"].as_str().unwrap_or_default().to_owned(),
-            url: issue["url"].as_str().unwrap_or_default().to_owned(),
-            state: issue["state"].as_str().unwrap_or("UNKNOWN").to_owned(),
-            title: issue["title"]
-                .as_str()
-                .ok_or_else(|| PtError::external("missing issue title"))?
-                .to_owned(),
-            body: decode_body(issue)?,
-            updated_at: issue["updatedAt"]
-                .as_str()
-                .ok_or_else(|| PtError::external("missing issue timestamp"))?
-                .to_owned(),
-            assignees,
-            labels,
-            linked_prs,
-            blocked_by_numbers: Vec::new(),
-            sub_issue_numbers: Vec::new(),
+        Ok(pages)
+    }
+    pub(crate) fn rows(&self, path: &str) -> PtResult<Vec<Value>> {
+        let pages = self.pages::<Vec<Value>>(path)?;
+        if pages
+            .iter()
+            .any(|page| page.len() > 100 || (pages.len() > 1 && page.is_empty()))
+        {
+            return Err(PtError::external(format!("invalid page at {path}")));
+        }
+        Ok(pages.into_iter().flatten().collect())
+    }
+    fn cached(&self, slug: &str) -> PtResult<RepoInfo> {
+        if let Some(info) = self.cache.borrow().get(&slug.to_ascii_lowercase()) {
+            return Ok(info.clone());
+        }
+        self.repository(slug)
+    }
+    fn edge(&self, v: &Value) -> PtResult<IssueEdge> {
+        let repo = self.cached(repo_from(v)?)?;
+        Ok(IssueEdge {
+            issue: issue_key(v, &repo.key)?,
+            state: state(v)?,
+            state_reason: nullable(v, "state_reason")?,
+            created_at: timestamp(v, "created_at")?,
         })
     }
+    fn edges(&self, path: &str, expected: Option<usize>) -> PtResult<Vec<IssueEdge>> {
+        let mut edges = BTreeMap::new();
+        for v in self.rows(path)? {
+            let e = self.edge(&v)?;
+            if edges.insert(e.issue.id, e).is_some() {
+                return Err(malformed());
+            }
+        }
+        if expected.is_some_and(|n| n != edges.len()) {
+            return Err(PtError::external("edge count mismatch"));
+        }
+        Ok(edges.into_values().collect())
+    }
+    fn linked_pr(&self, v: &Value) -> PtResult<ObservedPr> {
+        let slug = repo_from(v)?;
+        let repo = self.cached(slug)?;
+        let number = positive(v, "number")?;
+        let detail: Value = self.get(&format!("repos/{slug}/pulls/{number}"))?;
+        let base = &detail["base"]["repo"];
+        if positive(&detail, "number")? != number
+            || positive(base, "id")? != repo.key.id
+            || text(base, "full_name")? != slug
+            || text(&detail, "html_url")? != format!("https://github.com/{slug}/pull/{number}")
+        {
+            return Err(malformed());
+        }
+        positive(&detail, "id")?;
+        let merged_at = nullable(&detail, "merged_at")?;
+        if let Some(t) = &merged_at {
+            parse_rfc3339(t).map_err(|_| malformed())?;
+        }
+        Ok(ObservedPr {
+            detail_confirmed: true,
+            merged_at,
+            number,
+            url: text(&detail, "html_url")?.into(),
+            state: state(&detail)?.as_str().into(),
+            is_draft: detail["draft"].as_bool().ok_or_else(malformed)?,
+            head_oid: Some(sha(&detail["head"], "sha")?),
+            checks_state: None,
+            author: Some(text(&detail["user"], "login")?.into()),
+        })
+    }
+    fn timeline(&self, path: &str) -> Coverage<Vec<ObservedPr>> {
+        let rows = match self.rows(path) {
+            Ok(rows) => rows,
+            Err(e) => return optional(path, Err(e)),
+        };
+        let mut prs = BTreeMap::new();
+        let mut partial = false;
+        for v in rows {
+            let Some(event) = v["event"].as_str() else {
+                partial = true;
+                continue;
+            };
+            if !matches!(event, "cross-referenced" | "connected" | "disconnected") {
+                continue;
+            }
+            let source = &v["source"]["issue"];
+            if !source["pull_request"].is_object() {
+                if event != "cross-referenced" || !source.is_object() {
+                    partial = true;
+                }
+                continue;
+            }
+            match self.linked_pr(source) {
+                Ok(pr) => {
+                    if event == "disconnected" {
+                        prs.remove(&pr.url);
+                    } else {
+                        prs.insert(pr.url.clone(), pr);
+                    }
+                }
+                Err(_) => partial = true,
+            }
+        }
+        let data = prs.into_values().collect();
+        if partial {
+            Coverage::Partial {
+                data,
+                reason: format!("{path}: unresolved PR links"),
+            }
+        } else {
+            Coverage::Complete(data)
+        }
+    }
 }
-
-/// `Value` indexing would silently turn an absent key into a JSON null.
-pub(crate) fn decode_body(issue: &serde_json::Value) -> PtResult<Option<String>> {
-    match issue.get("body") {
-        Some(serde_json::Value::String(raw)) => Ok(Some(raw.clone())),
-        Some(serde_json::Value::Null) => Ok(None),
-        _ => Err(PtError::external("missing or malformed issue body")),
+impl<R: GhRunner> GitHubTransport for GhCliTransport<R> {
+    fn repository(&self, repo: &str) -> PtResult<RepoInfo> {
+        RepoSlug::parse(repo)?;
+        let v: Value = self.get(&format!("repos/{repo}"))?;
+        let name = text(&v, "full_name")?;
+        RepoSlug::parse(name).map_err(|_| malformed())?;
+        let visibility = text(&v, "visibility")?;
+        if !repo.eq_ignore_ascii_case(name)
+            || !matches!(visibility, "private" | "public" | "internal")
+        {
+            return Err(PtError::conflict(
+                "repository renamed or invalid visibility; review target",
+            ));
+        }
+        let key = RepoRef {
+            id: positive(&v, "id")?,
+            full_name: name.into(),
+        };
+        let info = RepoInfo {
+            key,
+            default_branch: text(&v, "default_branch")?.into(),
+            visibility: visibility.into(),
+        };
+        let mut cache = self.cache.borrow_mut();
+        if cache
+            .values()
+            .any(|old| (old.key.id == info.key.id) != old.key.full_name.eq_ignore_ascii_case(name))
+        {
+            return Err(PtError::conflict("repository identity changed"));
+        }
+        cache.insert(name.to_ascii_lowercase(), info.clone());
+        Ok(info)
+    }
+    fn list_issues(&self, repo: &str, state: &str) -> PtResult<Vec<IssueKey>> {
+        if !matches!(state, "open" | "closed" | "all") {
+            return Err(PtError::invalid("invalid issue state"));
+        }
+        let key = self.cached(repo)?.key;
+        let mut issues = BTreeMap::new();
+        let mut numbers = BTreeMap::new();
+        for v in self.rows(&format!("repos/{repo}/issues?state={state}"))? {
+            if v["pull_request"].is_object() {
+                continue;
+            }
+            let issue = issue_key(&v, &key)?;
+            if numbers.insert(issue.number, issue.id).is_some()
+                || issues.insert(issue.id, issue).is_some()
+            {
+                return Err(PtError::external("duplicate issue in scan"));
+            }
+        }
+        Ok(issues.into_values().collect())
+    }
+    fn fetch_issue(&self, repo: &str, number: i64) -> PtResult<RemoteIssueSnapshot> {
+        if number <= 0 {
+            return Err(PtError::invalid("positive issue number required"));
+        }
+        let key = self.cached(repo)?.key;
+        let path = format!("repos/{repo}/issues/{number}");
+        let v: Value = self.get(&path)?;
+        let issue = issue_key(&v, &key)?;
+        if issue.number != number {
+            return Err(PtError::conflict("issue locator changed"));
+        }
+        let title = text(&v, "title")?.to_owned();
+        let body = decode_body(&v)?;
+        let state = state(&v)?;
+        let state_reason = nullable(&v, "state_reason")?;
+        let updated_at = timestamp(&v, "updated_at")?;
+        let parent_path = format!("{path}/parent");
+        let parent = match v.get("parent_issue_url") {
+            Some(Value::Null) => Coverage::Complete(None),
+            _ => optional(
+                &parent_path,
+                self.get::<Value>(&parent_path)
+                    .and_then(|v| self.edge(&v))
+                    .map(Some),
+            ),
+        };
+        let sub = format!("{path}/sub_issues");
+        let blocked = format!("{path}/dependencies/blocked_by");
+        let count = v["sub_issues_summary"]["total"]
+            .as_u64()
+            .map(|n| n as usize);
+        let blockers = v["issue_dependencies_summary"]["blocked_by"]
+            .as_u64()
+            .map(|n| n as usize);
+        Ok(RemoteIssueSnapshot {
+            key: issue,
+            state,
+            state_reason,
+            title,
+            body,
+            updated_at,
+            labels: names(&v, "labels", "name"),
+            assignees: names(&v, "assignees", "login"),
+            parent,
+            sub_issues: optional(&sub, self.edges(&sub, count)),
+            blocked_by: optional(&blocked, self.edges(&blocked, blockers)),
+            linked_prs: self.timeline(&format!("{path}/timeline")),
+        })
     }
 }

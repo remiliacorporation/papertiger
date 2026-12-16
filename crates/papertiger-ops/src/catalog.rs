@@ -253,6 +253,15 @@ pub const VERBS: &[VerbSpec] = &[
     },
     // Multiplayer & Portable Contracts
     VerbSpec {
+        name: "intake",
+        aliases: &[],
+        group: "multiplayer",
+        summary: "Observe GitHub issues and dependencies online. Only a confirmed single-issue preview admits local work.",
+        usage: "papertiger intake OWNER/REPO#N [--attach <id> [--adopt-plain] | --create --plan SLUG --kind KIND [--parent <id>]] [--confirm SNAPSHOT_SHA256] | intake --repo OWNER/REPO --scan [--state open|closed|all]",
+        read_only: false,
+        example: "papertiger intake OWNER/REPO#1",
+    },
+    VerbSpec {
         name: "share",
         aliases: &[],
         group: "multiplayer",

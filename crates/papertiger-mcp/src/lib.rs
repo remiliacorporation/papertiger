@@ -234,12 +234,16 @@ fn handle_tools_list() -> Value {
             },
             {
                 "name": "pt_sync",
-                "description": "Pull GitHub observations only (default) or list local conflicts. Local recover revokes approvals; sharing is disabled.",
+                "description": "Pull GitHub observations only (default) or list local conflicts. Intake observes issues; confirm a single preview to admit. Local recover revokes approvals; sharing is disabled.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "action": { "type": "string", "enum": ["sync", "conflicts"], "default":"sync" },
-                        "repo": { "type": "string" }, "recover":{"type":"boolean"}
+                        "action": { "type": "string", "enum": ["sync", "conflicts","intake"], "default":"sync" },
+                        "repo": { "type": "string" }, "recover":{"type":"boolean"},
+                        "issue":{"type":"string"},"attach":{"type":"string"},"parent":{"type":"string"},
+                        "create":{"type":"boolean"},"plan":{"type":"string"},"kind":{"type":"string"},
+                        "scan":{"type":"boolean"},"state":{"type":"string","enum":["open","closed","all"]},
+                        "confirm":{"type":"string"},"adopt_plain":{"type":"boolean"}
                     },"additionalProperties":false
                 }
             }
@@ -389,47 +393,7 @@ fn dispatch_tool(ctx: &AppContext, name: &str, args: &Value) -> PtResult<String>
                 request_id: str_arg(args, "request_id"),
             }
         }
-        "pt_sync" => {
-            #[derive(serde::Deserialize)]
-            #[serde(deny_unknown_fields)]
-            struct Args {
-                #[serde(default)]
-                action: Action,
-                #[serde(default)]
-                repo: Option<String>,
-                #[serde(default)]
-                recover: bool,
-            }
-            #[derive(Default, serde::Deserialize)]
-            #[serde(rename_all = "snake_case")]
-            enum Action {
-                #[default]
-                Sync,
-                Conflicts,
-            }
-            if !args.is_object() || args.get("repo").is_some_and(|v| !v.is_string()) {
-                return Err(PtError::invalid("invalid pt_sync arguments"));
-            }
-            let Args {
-                action,
-                repo,
-                recover,
-            } = serde_json::from_value(args.clone())
-                .map_err(|_| PtError::invalid("pt_sync accepts sync (pull only) or conflicts"))?;
-            match action {
-                Action::Sync if recover && repo.is_none() => Command::RecoverSync,
-                _ if recover => {
-                    return Err(PtError::invalid(
-                        "recover is local-only and mutually exclusive",
-                    ));
-                }
-                Action::Conflicts if repo.is_none() => Command::Conflicts {
-                    include_resolved: false,
-                },
-                Action::Conflicts => return Err(PtError::invalid("unexpected repo for conflicts")),
-                Action::Sync => Command::Sync { repo },
-            }
-        }
+        "pt_sync" => sync_command(args)?,
         other => {
             return Err(PtError::invalid(format!("unknown MCP tool '{other}'")));
         }
@@ -544,4 +508,80 @@ fn str_list_arg(args: &Value, key: &str) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+fn sync_command(args: &Value) -> PtResult<Command> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Args {
+        #[serde(default)]
+        action: Action,
+        repo: Option<String>,
+        recover: Option<bool>,
+        issue: Option<String>,
+        attach: Option<String>,
+        parent: Option<String>,
+        plan: Option<String>,
+        kind: Option<String>,
+        create: Option<bool>,
+        scan: Option<bool>,
+        state: Option<String>,
+        confirm: Option<String>,
+        adopt_plain: Option<bool>,
+    }
+    #[derive(Default, serde::Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum Action {
+        #[default]
+        Sync,
+        Conflicts,
+        Intake,
+    }
+    let bad = || PtError::invalid("invalid or unexpected pt_sync arguments");
+    let map = args.as_object().ok_or_else(bad)?;
+    if map.values().any(Value::is_null) {
+        return Err(bad());
+    }
+    let a: Args = serde_json::from_value(args.clone()).map_err(|_| bad())?;
+    match a.action {
+        Action::Conflicts if map.keys().all(|k| k == "action") => Ok(Command::Conflicts {
+            include_resolved: false,
+        }),
+        Action::Sync
+            if map
+                .keys()
+                .all(|k| matches!(k.as_str(), "action" | "repo" | "recover")) =>
+        {
+            if a.recover == Some(true) {
+                if a.repo.is_some() {
+                    return Err(bad());
+                }
+                Ok(Command::RecoverSync)
+            } else {
+                Ok(Command::Sync { repo: a.repo })
+            }
+        }
+        Action::Intake if a.recover.is_none() => {
+            let req = papertiger_ops::IntakeRequest {
+                repo: a.repo,
+                issue: a.issue,
+                scan: a.scan.unwrap_or(false),
+                state: a.state,
+                create: a.create.unwrap_or(false),
+                plan: a.plan,
+                kind: a
+                    .kind
+                    .as_deref()
+                    .map(TaskKind::parse_assignable)
+                    .transpose()?,
+                parent: a.parent.as_deref().map(parse_task_selector).transpose()?,
+                attach: a.attach.as_deref().map(parse_task_selector).transpose()?,
+                confirm: a.confirm,
+                adopt_plain: a.adopt_plain.unwrap_or(false),
+            };
+            req.validate()?;
+            Ok(Command::Intake(Box::new(req)))
+        }
+        _ => Err(bad()),
+    }
 }

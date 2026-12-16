@@ -1,12 +1,14 @@
-//! Pull-only GitHub observations. No publication or changes to local task prose.
-use crate::transport::{GITHUB_BACKEND, GitHubTransport};
+//! Read-only GitHub refresh. No queued operation is consumed by a pull.
+use crate::{
+    intake::{ScanBudget, projection, traverse},
+    transport::{GITHUB_BACKEND, GitHubTransport},
+};
 use papertiger_core::{
-    IdentityState, PtError, PtResult, SessionInfo, WorkObservation, now_rfc3339, parse_issue_body,
-    sha256_hex,
+    IdentityState, IssueKey, PtError, PtResult, RepoRef, RepoSlug, SessionInfo, WorkBinding,
 };
 use papertiger_store::Store;
 use serde::Serialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct SyncReport {
@@ -16,132 +18,91 @@ pub struct SyncReport {
     pub warnings: Vec<String>,
 }
 
+pub(crate) fn bound_key(b: &WorkBinding) -> PtResult<IssueKey> {
+    let missing = || PtError::conflict("incomplete binding identity");
+    let key = IssueKey {
+        repository: RepoRef {
+            id: b.repository_id.ok_or_else(missing)?,
+            full_name: b.repository.clone(),
+        },
+        id: b.remote_issue_id.ok_or_else(missing)?,
+        number: b.remote_number.ok_or_else(missing)?,
+        node_id: b.remote_node_id.clone().ok_or_else(missing)?,
+        url: b.remote_url.clone().ok_or_else(missing)?,
+    };
+    key.validate()?;
+    Ok(key)
+}
 pub fn sync_repository(
     store: &mut Store,
     _session: &SessionInfo,
-    transport: &dyn GitHubTransport,
+    gh: &dyn GitHubTransport,
     repository: &str,
 ) -> PtResult<SyncReport> {
+    RepoSlug::parse(repository)?;
     let mut report = SyncReport {
-        repository: repository.to_owned(),
+        repository: repository.into(),
         ..Default::default()
     };
-    let now = now_rfc3339();
-
-    report.warnings.push("Pull only: publication, imports and automatic merges disabled; observations may be incomplete.".into());
+    report
+        .warnings
+        .push("Pull only: no publication, imports or automatic merges.".into());
     let legacy = store.legacy_hold_count()?;
     if legacy > 0 {
         report.warnings.push(format!(
             "{legacy} legacy records require review across this authority; inspect conflicts"
         ));
     }
-    let mut snapshots = Vec::new();
-    let mut adj = HashMap::new();
-    for binding in store.list_work_bindings(GITHUB_BACKEND, repository)? {
-        if binding.identity_state != IdentityState::Confirmed {
-            report.warnings.push(format!(
-                "binding {} requires identity review",
-                binding.binding_id
-            ));
+    let mut cache = BTreeMap::new();
+    let mut failure = None;
+    for b in store.list_work_bindings(GITHUB_BACKEND, repository)? {
+        if b.identity_state != IdentityState::Confirmed {
+            report
+                .warnings
+                .push(format!("binding {} requires identity review", b.binding_id));
             continue;
         }
-        let number = binding
-            .remote_number
-            .ok_or_else(|| PtError::conflict("missing issue number"))?;
-        let snapshot = match transport.fetch_issue(repository, number) {
-            Ok(s)
-                if s.number == number
-                    && binding.remote_node_id.as_ref() == Some(&s.node_id)
-                    && binding.remote_url.as_ref() == Some(&s.url) =>
-            {
-                s
-            }
-            result => {
-                store.mark_observation_stale(&binding)?;
-                result?;
-                return Err(PtError::conflict("GitHub issue identity mismatch"));
+        let key = bound_key(&b)?;
+        let graph = match traverse(
+            gh,
+            std::slice::from_ref(&key),
+            ScanBudget::default(),
+            &mut cache,
+        ) {
+            Ok(graph) => graph,
+            Err(err) => {
+                store.mark_observation_stale(&b)?;
+                failure = Some(err);
+                continue;
             }
         };
-        adj.insert(number, snapshot.blocked_by_numbers.clone());
-        snapshots.push((binding, snapshot));
-    }
-    for (binding, mut snap) in snapshots {
-        // Hash exact decoded text (including JSON null) separately from semantic fields.
-        let body_digest = match &snap.body {
-            Some(raw) => sha256_hex(raw.as_bytes()),
-            // The null sentinel cannot be a decoded UTF-8 body.
-            None => sha256_hex(&[0xff]),
-        };
-        snap.blocked_by_numbers.sort_unstable();
-        snap.blocked_by_numbers.dedup();
-        snap.sub_issue_numbers.sort_unstable();
-        snap.sub_issue_numbers.dedup();
-        snap.labels.sort();
-        snap.assignees.sort();
-        let coverage = serde_json::json!({"complete":false});
-        let relations = serde_json::json!({"children":snap.sub_issue_numbers,"blockers":snap.blocked_by_numbers});
-        let remote_digest = sha256_hex(&serde_json::to_vec(&serde_json::json!({
-            "repository":binding.repository,"repository_id":binding.repository_id,"issue_id":binding.remote_issue_id,
-            "node_id":snap.node_id,"number":snap.number,"url":snap.url,"title":snap.title,"body":snap.body,
-            "state":snap.state,"labels":snap.labels,"assignees":snap.assignees,"relations":relations,"coverage":coverage,
-        }))?);
-        let parsed = parse_issue_body(snap.body.as_deref().unwrap_or(""), &snap.labels);
-        let mut holds = Vec::new();
-        if binding.base_revision.is_none() {
-            holds.push("unconfirmed_base");
+        let snap = &cache[&key.id];
+        let (obs, mut holds) = projection(snap, &graph, b.binding_id)?;
+        if b.base_revision.is_none() {
+            holds.push("unconfirmed_base".into());
         }
-        if !parsed.structured_complete {
-            holds.push("raw_drift");
+        if !obs.structured_complete {
+            holds.push("raw_drift".into());
         }
-        if snap
-            .blocked_by_numbers
-            .iter()
-            .any(|id| reaches(&adj, *id, snap.number))
-        {
-            holds.push("dependencies");
+        for n in graph.nodes.values() {
+            report.warnings.extend(n.gaps.clone());
         }
-        let obs = WorkObservation {
-            binding_id: binding.binding_id,
-            source: GITHUB_BACKEND.to_owned(),
-            remote_digest,
-            state_reason: None,
-            raw_title: snap.title,
-            raw_body: snap.body,
-            updated_remote_at: Some(snap.updated_at),
-            dialect: parsed.analysis.dialect.as_str().into(),
-            coverage,
-            relations,
-            blocking_count: 1,
-            remote_state: snap.state,
-            assignees: snap.assignees,
-            labels: snap.labels,
-            linked_prs: snap.linked_prs,
-            observed_at: now.clone(),
-            body_digest,
-            structured_complete: parsed.structured_complete,
-        };
-        store.record_observation(&binding, &obs, &holds)?;
+        if !graph.frontier.is_empty() {
+            report.warnings.push(format!(
+                "{} dependency nodes inaccessible or beyond budget",
+                graph.frontier.len()
+            ));
+        }
+        store.record_observation(
+            &b,
+            &obs,
+            &holds.iter().map(String::as_str).collect::<Vec<_>>(),
+        )?;
         report.observations_updated += 1;
         report.conflicts_detected += holds.len();
     }
-    Ok(report)
-}
-
-fn reaches(adj: &HashMap<i64, Vec<i64>>, start: i64, target: i64) -> bool {
-    let mut visited = HashSet::new();
-    let mut stack = vec![start];
-    while let Some(u) = stack.pop() {
-        if u == target {
-            return true;
-        }
-        if !visited.insert(u) {
-            continue;
-        }
-        if let Some(nexts) = adj.get(&u) {
-            for v in nexts {
-                stack.push(*v);
-            }
-        }
+    if let Some(err) = failure {
+        return Err(err);
     }
-    false
+    Ok(report)
 }

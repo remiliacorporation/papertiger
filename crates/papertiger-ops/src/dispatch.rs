@@ -12,7 +12,10 @@ use papertiger_git::{
     diff_changed_paths, repository_name, resolve_authority, resolve_commit_spec, route_clear,
     route_set, route_show,
 };
-use papertiger_github::{GhCliTransport, SyncReport, sync_repository};
+use papertiger_github::{
+    GhCliTransport, GitHubTransport, IntakeReport, IntakeRequest, ProcessGh, SyncReport, intake,
+    sync_repository,
+};
 use papertiger_store::Store;
 use papertiger_store::mutate::{
     ClaimFilter, DecomposeNode, DecomposeReceipt, FinishTask, MutationReceipt, NewEvidenceReceipt,
@@ -246,6 +249,7 @@ pub enum Command {
         repo: Option<String>,
         dry_run: bool,
     },
+    Intake(Box<IntakeRequest>),
     Sync {
         repo: Option<String>,
     },
@@ -317,6 +321,7 @@ pub enum Outcome {
     ClaimEmpty,
     Evidence(Vec<EvidenceJudgment>),
 
+    Intake(Box<IntakeReport>),
     Sync(SyncReport),
     Conflicts(Vec<WorkConflict>),
 
@@ -375,18 +380,38 @@ fn resolve_commits(
 }
 
 fn resolve_github_repo(cwd: &Path, explicit: Option<&str>) -> PtResult<String> {
-    if let Some(r) = explicit {
-        if r.contains('/') {
-            return Ok(r.trim().to_owned());
+    let slug = explicit
+        .map(str::to_owned)
+        .or_else(|| detect_github_repo(cwd))
+        .ok_or_else(|| PtError::invalid("pass --repo OWNER/REPO"))?;
+    papertiger_core::RepoSlug::parse(&slug)?;
+    Ok(slug)
+}
+
+pub fn execute_github(
+    ctx: &AppContext,
+    cmd: Command,
+    gh: &dyn GitHubTransport,
+) -> PtResult<Outcome> {
+    match cmd {
+        Command::Intake(req) => Ok(Outcome::Intake(Box::new(intake(
+            gh,
+            &ctx.session,
+            &ctx.resolve().db_path,
+            &req,
+        )?))),
+        Command::Sync { repo } => {
+            let slug = resolve_github_repo(&ctx.cwd, repo.as_deref())?;
+            let mut store = Store::open_read_write(ctx.resolve().db_path)?;
+            Ok(Outcome::Sync(sync_repository(
+                &mut store,
+                &ctx.session,
+                gh,
+                &slug,
+            )?))
         }
-        return Err(PtError::invalid(format!(
-            "GitHub repository must be 'owner/repo', got '{r}'"
-        )));
+        _ => Err(PtError::invalid("expected GitHub command")),
     }
-    detect_github_repo(cwd).ok_or_else(|| {
-        PtError::invalid("could not infer GitHub 'owner/repo' from git origin remote")
-            .with_hint("pass `--repo owner/repo` explicitly")
-    })
 }
 
 pub fn execute(ctx: &AppContext, cmd: Command) -> PtResult<Outcome> {
@@ -963,16 +988,8 @@ pub fn execute(ctx: &AppContext, cmd: Command) -> PtResult<Outcome> {
                 },
             )?))
         }
-        Command::Sync { repo } => {
-            let repo_slug = resolve_github_repo(&ctx.cwd, repo.as_deref())?;
-            let mut store = Store::open_read_write(&res.db_path)?;
-            let transport = GhCliTransport;
-            Ok(Outcome::Sync(sync_repository(
-                &mut store,
-                &ctx.session,
-                &transport,
-                &repo_slug,
-            )?))
+        Command::Sync { .. } | Command::Intake(_) => {
+            execute_github(ctx, cmd, &GhCliTransport::<ProcessGh>::default())
         }
         Command::Import { path } => {
             let text = std::fs::read_to_string(&path)?;

@@ -5,6 +5,8 @@ pub mod error;
 mod issue_body;
 pub mod model;
 pub mod privacy;
+pub mod remote;
+pub use remote::*;
 pub mod time;
 pub mod tokenizer;
 pub mod work;

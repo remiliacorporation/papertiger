@@ -26,6 +26,7 @@ fn temp_dir(label: &str) -> PathBuf {
 #[test]
 fn catalog_discovery_and_per_verb_schema_stay_compact() {
     assert!(find_verb("orient").is_some());
+    assert!(find_verb("intake").unwrap().usage.contains("--confirm"));
     assert_eq!(find_verb("done").unwrap().name, "finish");
     assert_eq!(find_verb("search").unwrap().name, "find");
 

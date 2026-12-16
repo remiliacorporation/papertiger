@@ -523,6 +523,55 @@ fn render_agent(outcome: &Outcome) -> String {
                 );
             }
         }
+        Outcome::Intake(report) => {
+            for key in &report.issues {
+                let _ = writeln!(
+                    out,
+                    "{} (repo {}, issue {})",
+                    key.url, key.repository.id, key.id
+                );
+            }
+            if let Some(title) = &report.title {
+                let _ = writeln!(out, "{title:?} {:?}", report.dialect);
+            }
+            if let Some(graph) = &report.graph {
+                for n in graph.nodes.values() {
+                    let _ = writeln!(
+                        out,
+                        "{} {:?} blockers={} children={} gaps={:?}",
+                        n.key.url,
+                        n.settlement,
+                        n.blockers.len(),
+                        n.children.len(),
+                        n.gaps
+                    );
+                }
+                for key in graph.frontier.values() {
+                    let _ = writeln!(out, "unknown: {}", key.url);
+                }
+            }
+            if let Some(raw) = &report.raw_digest {
+                let _ = writeln!(out, "body sha256:{raw}");
+            }
+            if let Some(digest) = &report.snapshot_digest {
+                let _ = writeln!(out, "snapshot {digest}");
+            }
+            if let Some(receipt) = &report.admission {
+                let _ = writeln!(
+                    out,
+                    "bound task {} (existing={})",
+                    receipt.seq, receipt.existing
+                );
+            } else if let Some(target) = &report.target {
+                let _ = writeln!(
+                    out,
+                    "preview {target:?}; adopt_plain={}; rerun with --confirm <snapshot> to admit",
+                    report.adopt_plain
+                );
+            } else {
+                out.push_str("Observation only; no local changes.\n");
+            }
+        }
         Outcome::Sync(s) => {
             let _ = writeln!(
                 out,

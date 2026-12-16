@@ -399,25 +399,7 @@ impl Store {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_sql_err)?;
-        if issue.url
-            != format!(
-                "https://github.com/{}/issues/{}",
-                issue.repository, issue.number
-            )
-            || issue.node_id.trim().is_empty()
-            || issue.number <= 0
-            || issue.issue_id <= 0
-            || issue.repository_id <= 0
-        {
-            return Err(PtError::invalid("invalid issue identity"));
-        }
-        if tx.query_row("SELECT EXISTS(SELECT 1 FROM work_bindings WHERE backend='github' AND
-            (remote_issue_id=?1 OR remote_node_id=?2 OR (repository=?3 AND (work_uid=?4 OR remote_number=?5 OR repository_id<>?6))
-             OR (repository_id=?6 AND repository<>?3)))",params![issue.issue_id,issue.node_id,issue.repository,uid,issue.number,issue.repository_id],|r|r.get::<_,bool>(0)).map_err(map_sql_err)? {
-            return Err(PtError::conflict("issue or repository identity already bound or disputed"));
-        }
-        let id=tx.query_row("INSERT INTO work_bindings(work_uid,backend,repository,repository_id,remote_issue_id,remote_node_id,remote_number,remote_url,identity_state,updated_at)
-            VALUES(?1,'github',?2,?3,?4,?5,?6,?7,'confirmed',?8) RETURNING binding_id",params![uid,issue.repository,issue.repository_id,issue.issue_id,issue.node_id,issue.number,issue.url,now_rfc3339()],|r|r.get(0)).map_err(map_sql_err)?;
+        let id = insert_binding(&tx, uid, issue)?;
         refresh_work(&tx, uid)?;
         tx.commit().map_err(map_sql_err)?;
         Ok(id)
@@ -523,67 +505,7 @@ impl Store {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_sql_err)?;
-        check_binding(&tx, b)?;
-        if obs.binding_id != b.binding_id || obs.source != b.backend {
-            return Err(PtError::invalid("wrong observation target"));
-        }
-        let reviews = obs
-            .linked_prs
-            .iter()
-            .filter(|pr| pr.is_reviewable())
-            .count();
-        let sql="INSERT INTO work_observations(
-                binding_id,source,remote_state,state_reason,assignees_json,labels_json,linked_prs_json,
-                body_digest,structured_complete,observed_at,raw_title,raw_body,updated_remote_at,
-                remote_digest,dialect,coverage_json,relations_json,reviewable_pr_count,blocking_count)
-            VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)
-            ON CONFLICT(binding_id) DO UPDATE SET
-                remote_state=excluded.remote_state,state_reason=excluded.state_reason,
-                assignees_json=excluded.assignees_json,labels_json=excluded.labels_json,
-                linked_prs_json=excluded.linked_prs_json,body_digest=excluded.body_digest,
-                structured_complete=excluded.structured_complete,observed_at=excluded.observed_at,
-                raw_title=excluded.raw_title,raw_body=excluded.raw_body,
-                updated_remote_at=excluded.updated_remote_at,remote_digest=excluded.remote_digest,
-                dialect=excluded.dialect,coverage_json=excluded.coverage_json,relations_json=excluded.relations_json,
-                reviewable_pr_count=excluded.reviewable_pr_count,
-                blocking_count=excluded.blocking_count,last_error=NULL";
-        tx.execute(
-            sql,
-            params![
-                obs.binding_id,
-                obs.source,
-                obs.remote_state,
-                obs.state_reason,
-                serde_json::to_string(&obs.assignees)?,
-                serde_json::to_string(&obs.labels)?,
-                serde_json::to_string(&obs.linked_prs)?,
-                obs.body_digest,
-                obs.structured_complete,
-                obs.observed_at,
-                obs.raw_title,
-                obs.raw_body,
-                obs.updated_remote_at,
-                obs.remote_digest,
-                obs.dialect,
-                obs.coverage.to_string(),
-                obs.relations.to_string(),
-                reviews as i64,
-                obs.blocking_count as i64
-            ],
-        )
-        .map_err(map_sql_err)?;
-        for field in holds {
-            tx.execute("INSERT INTO work_conflicts(conflict_id,binding_id,work_uid,field,base_value,local_value,remote_value,invalidates_proofs,detected_at,generation,status,fingerprint)
-                VALUES (?1,?2,?3,?4,'null','null',?5,1,?6,?7,'open',?8)
-                ON CONFLICT(binding_id,field) WHERE resolution IS NULL DO UPDATE SET remote_value=excluded.remote_value,fingerprint=excluded.fingerprint,detected_at=excluded.detected_at WHERE fingerprint<>excluded.fingerprint",
-                params![new_uuid_v7(),b.binding_id,b.work_uid,field,serde_json::json!({"structural":field,"digest":obs.remote_digest}).to_string(),obs.observed_at,b.generation,obs.remote_digest]).map_err(map_sql_err)?;
-        }
-        tx.execute(
-            "UPDATE work_bindings SET generation=generation+1 WHERE binding_id=?1",
-            [b.binding_id],
-        )
-        .map_err(map_sql_err)?;
-        refresh_work(&tx, &b.work_uid)?;
+        observe_in(&tx, b, obs, holds)?;
         tx.commit().map_err(map_sql_err)
     }
 
@@ -849,5 +771,370 @@ impl Store {
             proposed_title: contract.title,
             proposed_body,
         }))
+    }
+}
+
+fn insert_binding(tx: &Connection, uid: &str, issue: &ConfirmedIssue<'_>) -> PtResult<i64> {
+    papertiger_core::RepoSlug::parse(issue.repository)?;
+    if issue.url
+        != format!(
+            "https://github.com/{}/issues/{}",
+            issue.repository, issue.number
+        )
+        || issue.node_id.trim().is_empty()
+        || issue.number <= 0
+        || issue.issue_id <= 0
+        || issue.repository_id <= 0
+    {
+        return Err(PtError::invalid("invalid issue identity"));
+    }
+    if tx.query_row("SELECT EXISTS(SELECT 1 FROM work_bindings WHERE backend='github' AND
+            (remote_issue_id=?1 OR remote_node_id=?2 OR (repository=?3 AND (work_uid=?4 OR remote_number=?5 OR repository_id<>?6))
+             OR (repository_id=?6 AND repository<>?3)))",params![issue.issue_id,issue.node_id,issue.repository,uid,issue.number,issue.repository_id],|r|r.get::<_,bool>(0)).map_err(map_sql_err)? {
+            return Err(PtError::conflict("issue or repository identity already bound or disputed"));
+        }
+    let id=tx.query_row("INSERT INTO work_bindings(work_uid,backend,repository,repository_id,remote_issue_id,remote_node_id,remote_number,remote_url,identity_state,updated_at)
+            VALUES(?1,'github',?2,?3,?4,?5,?6,?7,'confirmed',?8) RETURNING binding_id",params![uid,issue.repository,issue.repository_id,issue.issue_id,issue.node_id,issue.number,issue.url,now_rfc3339()],|r|r.get(0)).map_err(map_sql_err)?;
+    Ok(id)
+}
+
+fn observe_in(
+    tx: &Connection,
+    b: &WorkBinding,
+    obs: &WorkObservation,
+    holds: &[&str],
+) -> PtResult<()> {
+    check_binding(tx, b)?;
+    if obs.binding_id != b.binding_id || obs.source != b.backend {
+        return Err(PtError::invalid("wrong observation target"));
+    }
+    let reviews = obs
+        .linked_prs
+        .iter()
+        .filter(|pr| pr.is_reviewable())
+        .count();
+    let sql="INSERT INTO work_observations(
+                binding_id,source,remote_state,state_reason,assignees_json,labels_json,linked_prs_json,
+                body_digest,structured_complete,observed_at,raw_title,raw_body,updated_remote_at,
+                remote_digest,dialect,coverage_json,relations_json,reviewable_pr_count,blocking_count)
+            VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)
+            ON CONFLICT(binding_id) DO UPDATE SET
+                remote_state=excluded.remote_state,state_reason=excluded.state_reason,
+                assignees_json=excluded.assignees_json,labels_json=excluded.labels_json,
+                linked_prs_json=excluded.linked_prs_json,body_digest=excluded.body_digest,
+                structured_complete=excluded.structured_complete,observed_at=excluded.observed_at,
+                raw_title=excluded.raw_title,raw_body=excluded.raw_body,
+                updated_remote_at=excluded.updated_remote_at,remote_digest=excluded.remote_digest,
+                dialect=excluded.dialect,coverage_json=excluded.coverage_json,relations_json=excluded.relations_json,
+                reviewable_pr_count=excluded.reviewable_pr_count,
+                blocking_count=excluded.blocking_count,last_error=NULL";
+    tx.execute(
+        sql,
+        params![
+            obs.binding_id,
+            obs.source,
+            obs.remote_state,
+            obs.state_reason,
+            serde_json::to_string(&obs.assignees)?,
+            serde_json::to_string(&obs.labels)?,
+            serde_json::to_string(&obs.linked_prs)?,
+            obs.body_digest,
+            obs.structured_complete,
+            obs.observed_at,
+            obs.raw_title,
+            obs.raw_body,
+            obs.updated_remote_at,
+            obs.remote_digest,
+            obs.dialect,
+            obs.coverage.to_string(),
+            obs.relations.to_string(),
+            reviews as i64,
+            obs.blocking_count as i64
+        ],
+    )
+    .map_err(map_sql_err)?;
+    for field in holds {
+        tx.execute("INSERT INTO work_conflicts(conflict_id,binding_id,work_uid,field,base_value,local_value,remote_value,invalidates_proofs,detected_at,generation,status,fingerprint)
+                VALUES (?1,?2,?3,?4,'null','null',?5,1,?6,?7,'open',?8)
+                ON CONFLICT(binding_id,field) WHERE resolution IS NULL DO UPDATE SET remote_value=excluded.remote_value,fingerprint=excluded.fingerprint,detected_at=excluded.detected_at WHERE fingerprint<>excluded.fingerprint",
+                params![new_uuid_v7(),b.binding_id,b.work_uid,field,serde_json::json!({"structural":field,"digest":obs.remote_digest}).to_string(),obs.observed_at,b.generation,obs.remote_digest]).map_err(map_sql_err)?;
+    }
+    tx.execute(
+        "UPDATE work_bindings SET generation=generation+1 WHERE binding_id=?1",
+        [b.binding_id],
+    )
+    .map_err(map_sql_err)?;
+    refresh_work(tx, &b.work_uid)?;
+    Ok(())
+}
+
+use papertiger_core::{AdmissionReceipt, AdmissionTarget, IssueAdmission, Priority, sha256_hex};
+
+fn target_digest(tx: &Connection, input: &IssueAdmission) -> PtResult<String> {
+    input.key.validate()?;
+    let obs = &input.observation;
+    if obs.source != "github" || !matches!(obs.remote_state.as_str(), "open" | "closed") {
+        return Err(PtError::invalid("invalid issue source or state"));
+    }
+    let task_revision = |seq: i64| -> PtResult<String> {
+        tx.query_row("SELECT json_array(t.task_id,t.kind,t.status,t.plan_id,s.revision,s.last_structural_event_id,w.revision_digest,w.public_generation)
+            FROM tasks t JOIN task_summary s USING(task_id) LEFT JOIN task_work_bindings b USING(task_id) LEFT JOIN work_items w USING(work_uid) WHERE t.seq=?1",[seq],|r|r.get(0)).optional().map_err(map_sql_err)?.ok_or_else(||PtError::not_found("intake target missing"))
+    };
+    let target = match &input.target {
+        AdmissionTarget::Attach(seq) => task_revision(*seq)?,
+        AdmissionTarget::Create { plan, kind, parent } => {
+            if obs.remote_state != "open"
+                || input.adopt_plain
+                || *kind == papertiger_core::TaskKind::Work
+            {
+                return Err(PtError::invalid(
+                    "creation requires a new open issue and assignable kind",
+                ));
+            }
+            crate::mutate::validate_title(&obs.raw_title)?;
+            if obs.raw_title.chars().any(char::is_control) {
+                return Err(PtError::invalid(
+                    "unsupported control character in issue title",
+                ));
+            }
+            let version:String=tx.query_row("SELECT json_array(plan_id,slug,title,updated_at) FROM plans WHERE slug=?1 AND status='active'",[plan],|r|r.get(0)).optional().map_err(map_sql_err)?.ok_or_else(||PtError::invalid("active target plan required"))?;
+            let parent_revision = if let Some(seq) = parent {
+                let p = load_task_core(tx, *seq)?;
+                if p.plan_slug != *plan || !p.status.is_open() {
+                    return Err(PtError::invalid("open parent in selected plan required"));
+                }
+                Some(task_revision(*seq)?)
+            } else {
+                None
+            };
+            serde_json::to_string(&(version, parent_revision))?
+        }
+    };
+    Ok(sha256_hex(&serde_json::to_vec(&(
+        "intake.v1",
+        &input.target,
+        target,
+        &input.key,
+        &obs.remote_digest,
+        &obs.raw_title,
+        &obs.raw_body,
+        &obs.remote_state,
+        &obs.coverage,
+        &obs.relations,
+        &input.holds,
+        input.adopt_plain,
+    ))?))
+}
+
+impl Store {
+    pub fn admission_digest(&self, input: &IssueAdmission) -> PtResult<String> {
+        let tx = self.conn.unchecked_transaction().map_err(map_sql_err)?;
+        target_digest(&tx, input)
+    }
+    pub fn admit_issue(
+        &mut self,
+        session: &SessionInfo,
+        input: &IssueAdmission,
+    ) -> PtResult<AdmissionReceipt> {
+        self.ensure_work_writable()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        let key = &input.key;
+        if input.expected != target_digest(&tx, input)? {
+            return Err(PtError::stale("intake intent changed; preview again"));
+        }
+        let mut verified_existing = None;
+        if let Some(b) = single_binding(&tx, "backend='github' AND remote_issue_id=?1", [key.id])? {
+            let seq=tx.query_row("SELECT seq FROM tasks JOIN task_work_bindings USING(task_id) WHERE work_uid=?1",[&b.work_uid],|r|r.get(0)).map_err(map_sql_err)?;
+            let task = load_task_core(&tx, seq)?;
+            let same_target = match &input.target {
+                AdmissionTarget::Attach(other) => *other == seq,
+                AdmissionTarget::Create { plan, kind, parent } => {
+                    task.plan_slug == *plan
+                        && task.kind == *kind
+                        && task.parent_id
+                            == parent
+                                .map(|n| load_task_core(&tx, n).map(|p| p.task_id))
+                                .transpose()?
+                }
+            };
+            if !same_target
+                || b.repository_id != Some(key.repository.id)
+                || b.remote_number != Some(key.number)
+                || b.remote_node_id.as_ref() != Some(&key.node_id)
+            {
+                return Err(PtError::conflict(
+                    "issue already mapped to a different target",
+                ));
+            }
+            if b.repository != key.repository.full_name {
+                // A verified rename is an explicit attach, never a redirect followed on pull.
+                if !matches!(input.target,AdmissionTarget::Attach(_)) || tx.query_row("SELECT EXISTS(SELECT 1 FROM work_bindings WHERE repository=?1 AND binding_id<>?2 AND (repository_id IS NULL OR repository_id<>?3))",params![key.repository.full_name,b.binding_id,key.repository.id],|r|r.get::<_,bool>(0)).map_err(map_sql_err)?{return Err(PtError::conflict("repository rename requires explicit identity review"));}
+                tx.execute("UPDATE work_bindings SET repository=?1,remote_url=?2,generation=generation+1 WHERE binding_id=?3",params![key.repository.full_name,key.url,b.binding_id]).map_err(map_sql_err)?;
+                verified_existing = Some(b.binding_id);
+            } else if input.adopt_plain && b.body_mode != papertiger_core::BodyMode::OwnedPlain {
+                verified_existing = Some(b.binding_id);
+            } else {
+                return Ok(AdmissionReceipt {
+                    seq,
+                    binding_id: b.binding_id,
+                    existing: true,
+                });
+            }
+        }
+        let now = now_rfc3339();
+        upsert_session(&tx, session, &now)?;
+        let seq = match &input.target {
+            AdmissionTarget::Attach(seq) => *seq,
+            AdmissionTarget::Create { plan, kind, parent } => crate::mutate::add_task_in(
+                &tx,
+                session,
+                &crate::mutate::NewTask {
+                    plan: Some(plan.clone()),
+                    kind: *kind,
+                    parent_seq: *parent,
+                    title: input.observation.raw_title.clone(),
+                    intent: String::new(),
+                    priority: Priority::Next,
+                    tags: vec![],
+                    needs_seqs: vec![],
+                    request_id: None,
+                },
+            )?
+            .seq
+            .ok_or_else(|| PtError::invalid_state("missing created task"))?,
+        };
+        let task = load_task_core(&tx, seq)?;
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT work_uid FROM task_work_bindings WHERE task_id=?1",
+                [task.task_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(map_sql_err)?;
+        let mut obs = input.observation.clone();
+        let uid = if let Some(uid) = existing {
+            uid
+        } else {
+            let parsed = papertiger_core::parse_issue_body(
+                obs.raw_body.as_deref().unwrap_or(""),
+                &obs.labels,
+            );
+            let contract = WorkContract {
+                schema: WORK_CONTRACT_SCHEMA.into(),
+                uid: new_uuid_v7(),
+                title: obs.raw_title.clone(),
+                kind: task.kind,
+                outcome: if parsed.structured_complete {
+                    parsed.outcome
+                } else {
+                    String::new()
+                },
+                acceptance: parsed.acceptance,
+                scope: if parsed.structured_complete {
+                    parsed.scope
+                } else {
+                    vec![]
+                },
+                verification: parsed.verification,
+                proof: parsed.proof,
+                parent_uid: None,
+                needs_uids: vec![],
+            };
+            let json = serde_json::to_string(&contract)?;
+            let rev = contract.revision_digest();
+            tx.execute("INSERT INTO work_items(work_uid,title,contract_json,definition_digest,acceptance_digest,revision_digest,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?7)",params![contract.uid,contract.title,json,contract.definition_digest(),contract.acceptance_digest(),rev,now]).map_err(map_sql_err)?;
+            tx.execute(
+                "INSERT INTO task_work_bindings(task_id,work_uid,bound_at) VALUES(?1,?2,?3)",
+                params![task.task_id, contract.uid, now],
+            )
+            .map_err(map_sql_err)?;
+            tx.execute("INSERT INTO work_revisions(work_uid,revision_digest,contract_json,source,observed_at) VALUES(?1,?2,?3,'github',?4)",params![contract.uid,rev,json,now]).map_err(map_sql_err)?;
+            contract.uid
+        };
+        let binding_id = if let Some(id) = verified_existing {
+            id
+        } else if let Some(legacy) = single_binding(
+            &tx,
+            "backend='github' AND work_uid=?1 AND repository=?2 AND identity_state='legacy'",
+            [uid.as_str(), key.repository.full_name.as_str()],
+        )? {
+            if legacy.remote_number != Some(key.number)
+                || legacy.remote_node_id.as_ref() != Some(&key.node_id)
+                || legacy.remote_url.as_ref() != Some(&key.url)
+            {
+                return Err(PtError::conflict(
+                    "legacy identity mismatch; explicit repair required",
+                ));
+            }
+            tx.execute("UPDATE work_bindings SET identity_state='confirmed',repository_id=?1,remote_issue_id=?2,generation=generation+1 WHERE binding_id=?3",params![key.repository.id,key.id,legacy.binding_id]).map_err(map_sql_err)?;
+            tx.execute("UPDATE work_legacy SET reviewed_at=?1 WHERE work_uid=?2 AND kind='binding' AND json_extract(row_json,'$.repository')=?3",params![now,uid,legacy.repository]).map_err(map_sql_err)?;
+            legacy.binding_id
+        } else {
+            insert_binding(
+                &tx,
+                &uid,
+                &ConfirmedIssue {
+                    repository: &key.repository.full_name,
+                    repository_id: key.repository.id,
+                    issue_id: key.id,
+                    number: key.number,
+                    node_id: &key.node_id,
+                    url: &key.url,
+                },
+            )?
+        };
+        let mut holds = input.holds.iter().map(String::as_str).collect::<Vec<_>>();
+        if input.adopt_plain {
+            let reviewed:Option<String>=tx.query_row("SELECT contract_json FROM work_items WHERE work_uid=?1 AND publication_state='curated'",[&uid],|r|r.get(0)).optional().map_err(map_sql_err)?;
+            let c: WorkContract = serde_json::from_str(&reviewed.ok_or_else(|| {
+                PtError::conflict("review public fields before adopting plain text")
+            })?)?;
+            if !obs.structured_complete
+                || obs.dialect != "plain"
+                || !holds.is_empty()
+                || obs.blocking_count != 0
+                || obs.raw_title != c.title
+                || obs.raw_body.as_ref() != Some(&papertiger_core::render_github_markdown(&c)?)
+                || !obs.coverage["gaps"].as_array().is_some_and(Vec::is_empty)
+                || !obs.relations["nodes"][key.id.to_string()]["parent"].is_null()
+                || !c.needs_uids.is_empty()
+                || c.parent_uid.is_some()
+            {
+                return Err(PtError::conflict(
+                    "plain adoption requires matching reviewed values and complete relations",
+                ));
+            }
+            tx.execute("UPDATE work_conflicts SET status='resolved',resolution='reviewed_baseline',resolved_at=?1 WHERE binding_id=?2 AND field IN ('unconfirmed_base','raw_drift') AND resolution IS NULL",params![now,binding_id]).map_err(map_sql_err)?;
+            tx.execute("UPDATE work_bindings SET body_mode='owned_plain',base_revision=?1,base_title=?2,base_body=?3,base_body_digest=?4,base_remote_digest=?5 WHERE binding_id=?6",params![c.revision_digest(),obs.raw_title,obs.raw_body,obs.body_digest,obs.remote_digest,binding_id]).map_err(map_sql_err)?;
+        } else {
+            holds.push("unconfirmed_base");
+        }
+        let b = single_binding(&tx, "binding_id=?1", [binding_id])?
+            .ok_or_else(|| PtError::conflict("binding missing"))?;
+        obs.binding_id = binding_id;
+        append_event(
+            &tx,
+            &now,
+            &session.actor,
+            "task",
+            Some(task.task_id),
+            Some(&task.plan_slug),
+            Some(seq),
+            None,
+            "issue_admitted",
+            None,
+            Some(&serde_json::json!({"binding_id":binding_id,"digest":input.expected})),
+        )?;
+        observe_in(&tx, &b, &obs, &holds)?;
+        tx.commit().map_err(map_sql_err)?;
+        Ok(AdmissionReceipt {
+            seq,
+            binding_id,
+            existing: verified_existing.is_some(),
+        })
     }
 }

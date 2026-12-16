@@ -11,21 +11,89 @@ use papertiger_store::mutate::{FinishTask, NewPlan, NewTask, TaskEdit};
 use crate::sync::sync_repository;
 use crate::transport::{GitHubTransport, RemoteIssueSnapshot};
 
+use crate::transport::RepoInfo;
+use papertiger_core::{Coverage, IssueEdge, IssueKey, IssueState, RepoRef};
+fn key(repo: &str, rid: i64, n: i64) -> IssueKey {
+    IssueKey {
+        repository: RepoRef {
+            id: rid,
+            full_name: repo.into(),
+        },
+        id: rid * 7000000000 + n,
+        node_id: format!("node_{rid}_{n}"),
+        number: n,
+        url: format!("https://github.com/{repo}/issues/{n}"),
+    }
+}
+fn edge(repo: &str, rid: i64, n: i64) -> IssueEdge {
+    IssueEdge {
+        issue: key(repo, rid, n),
+        state: IssueState::Open,
+        state_reason: None,
+        created_at: "2026-01-01T00:00:00Z".into(),
+    }
+}
+fn snapshot(repo: &str, rid: i64, n: i64) -> RemoteIssueSnapshot {
+    RemoteIssueSnapshot {
+        key: key(repo, rid, n),
+        state: IssueState::Open,
+        state_reason: None,
+        title: "Document startup".into(),
+        body: Some("## Outcome\n\nExplain setup\n".into()),
+        updated_at: "2026-01-01T00:00:00Z".into(),
+        assignees: Coverage::Complete(vec![]),
+        labels: Coverage::Complete(vec![]),
+        linked_prs: Coverage::Complete(vec![]),
+        blocked_by: Coverage::Complete(vec![]),
+        sub_issues: Coverage::Complete(vec![]),
+        parent: Coverage::Complete(None),
+    }
+}
 #[derive(Default)]
 struct MockState {
-    issues: BTreeMap<i64, RemoteIssueSnapshot>,
+    issues: BTreeMap<(i64, i64), RemoteIssueSnapshot>,
 }
 #[derive(Default)]
 struct MockGitHub {
     state: Mutex<MockState>,
 }
 impl GitHubTransport for MockGitHub {
-    fn fetch_issue(&self, _repo: &str, number: i64) -> PtResult<RemoteIssueSnapshot> {
+    fn repository(&self, repo: &str) -> PtResult<RepoInfo> {
         let st = self.state.lock().unwrap();
-        st.issues
-            .get(&number)
+        let key = st
+            .issues
+            .values()
+            .find(|s| s.key.repository.full_name == repo)
+            .ok_or_else(|| PtError::not_found("repository missing"))?
+            .key
+            .repository
+            .clone();
+        Ok(RepoInfo {
+            key,
+            default_branch: "main".into(),
+            visibility: "public".into(),
+        })
+    }
+    fn list_issues(&self, repo: &str, _state: &str) -> PtResult<Vec<IssueKey>> {
+        Ok(self
+            .state
+            .lock()
+            .unwrap()
+            .issues
+            .values()
+            .filter(|s| s.key.repository.full_name == repo)
+            .map(|s| s.key.clone())
+            .collect())
+    }
+    fn fetch_issue(&self, repo: &str, number: i64) -> PtResult<RemoteIssueSnapshot> {
+        let rid = self.repository(repo)?.key.id;
+        self.state
+            .lock()
+            .unwrap()
+            .issues
+            .get(&(rid, number))
             .cloned()
-            .ok_or_else(|| PtError::not_found(format!("issue #{number} missing")))
+            .ok_or_else(|| PtError::not_found("issue missing"))
     }
 }
 
@@ -162,7 +230,7 @@ fn hostile_zero_lock_in_multiplayer_acceptance_suite() {
         let contract = store.build_contract_from_task(seq).unwrap();
         let record = store.bind_task_to_work_item(&onno, seq, &contract).unwrap();
         let number = idx as i64 + 1;
-        let node_id = format!("node_{number}");
+        let node_id = format!("node_1_{number}");
         let url = format!("https://github.com/{repo}/issues/{number}");
         store
             .insert_confirmed_binding(
@@ -177,27 +245,16 @@ fn hostile_zero_lock_in_multiplayer_acceptance_suite() {
                 },
             )
             .unwrap();
-        gh.state.lock().unwrap().issues.insert(
-            number,
-            RemoteIssueSnapshot {
-                number,
-                node_id,
-                url,
-                state: "OPEN".into(),
-                body: Some(render_github_markdown(&contract).unwrap()),
-                updated_at: "2026-01-01T00:00:00Z".into(),
-                title: contract.title,
-                assignees: vec![],
-                labels: vec![],
-                linked_prs: vec![],
-                blocked_by_numbers: if number == 3 { vec![2] } else { vec![] },
-                sub_issue_numbers: if number == 1 {
-                    (2..=10).collect()
-                } else {
-                    vec![]
-                },
-            },
-        );
+        let mut snap = snapshot(repo, 1, number);
+        snap.body = Some(render_github_markdown(&contract).unwrap());
+        snap.title = contract.title;
+        if number == 3 {
+            snap.blocked_by = Coverage::Complete(vec![edge(repo, 1, 2)]);
+        }
+        if number == 1 {
+            snap.sub_issues = Coverage::Complete((2..=10).map(|n| edge(repo, 1, n)).collect());
+        }
+        gh.state.lock().unwrap().issues.insert((1, number), snap);
     }
     for _ in 0..2 {
         let report = sync_repository(&mut store, &onno, &gh, repo).unwrap();
@@ -224,8 +281,8 @@ fn hostile_zero_lock_in_multiplayer_acceptance_suite() {
     {
         let mut st = gh.state.lock().unwrap();
         // External PR + Maya acceptance edit on issue #2
-        let i2 = st.issues.get_mut(&2).unwrap();
-        i2.linked_prs.push(ObservedPr {
+        let i2 = st.issues.get_mut(&(1, 2)).unwrap();
+        i2.linked_prs = Coverage::Complete(vec![ObservedPr {
             detail_confirmed: true,
             merged_at: None,
             number: 105,
@@ -235,43 +292,29 @@ fn hostile_zero_lock_in_multiplayer_acceptance_suite() {
             head_oid: Some("b".repeat(40)),
             checks_state: Some("SUCCESS".into()),
             author: Some("ci-worker-bot".into()),
-        });
+        }]);
         i2.body
             .as_mut()
             .unwrap()
             .push_str("\n## Acceptance\n\n- [ ] Handle EOF cleanly\n");
 
         // Maya concurrent outcome edit on issue #3
-        let i3 = st.issues.get_mut(&3).unwrap();
+        let i3 = st.issues.get_mut(&(1, 3)).unwrap();
         i3.body = Some("## Outcome\n\nMaya rewrote outcome 2 for streaming backpressure\n".into());
 
         // Maya unstructured free-form prose on issue #4
-        let i4 = st.issues.get_mut(&4).unwrap();
+        let i4 = st.issues.get_mut(&(1, 4)).unwrap();
         i4.body = Some("Hey team, let's just handle retries with exponential backoff here.".into());
 
         // Maya creates brand-new sub-issue #99 under root #1
-        st.issues.insert(
-            99,
-            RemoteIssueSnapshot {
-                number: 99,
-                node_id: "I_node_99".into(),
-                url: format!("https://github.com/{repo}/issues/99"),
-                state: "OPEN".into(),
-                title: "Add fuzz corpus for malformed frames".into(),
-                body: Some("## Outcome\n\nSeed cargo-fuzz with truncated chunks\n".into()),
-                updated_at: "2026-01-01T00:00:00Z".into(),
-                assignees: vec!["maya".into()],
-                labels: vec![],
-                linked_prs: vec![],
-                blocked_by_numbers: vec![],
-                sub_issue_numbers: vec![],
-            },
-        );
-        st.issues.get_mut(&1).unwrap().sub_issue_numbers.push(99);
-
-        // Maya accidentally adds a blocked_by cycle: #5 blocked_by #6 and #6 blocked_by #5
-        st.issues.get_mut(&5).unwrap().blocked_by_numbers.push(6);
-        st.issues.get_mut(&6).unwrap().blocked_by_numbers.push(5);
+        let mut child = snapshot(repo, 1, 99);
+        child.title = "Add fuzz corpus for malformed frames".into();
+        child.assignees = Coverage::Complete(vec!["maya".into()]);
+        st.issues.insert((1, 99), child);
+        st.issues.get_mut(&(1, 1)).unwrap().sub_issues =
+            Coverage::Complete((2..=10).chain([99]).map(|n| edge(repo, 1, n)).collect());
+        st.issues.get_mut(&(1, 5)).unwrap().blocked_by = Coverage::Complete(vec![edge(repo, 1, 6)]);
+        st.issues.get_mut(&(1, 6)).unwrap().blocked_by = Coverage::Complete(vec![edge(repo, 1, 5)]);
     }
 
     // Onno edits offline:
@@ -352,7 +395,14 @@ fn hostile_zero_lock_in_multiplayer_acceptance_suite() {
     assert_eq!(finish_err.code, ErrorCode::Conflict);
 
     // Verify Maya's unstructured prose on issue #4 was NOT overwritten!
-    let i4_after = gh.state.lock().unwrap().issues.get(&4).unwrap().clone();
+    let i4_after = gh
+        .state
+        .lock()
+        .unwrap()
+        .issues
+        .get(&(1, 4))
+        .unwrap()
+        .clone();
     assert!(
         i4_after
             .body
@@ -458,21 +508,12 @@ fn foreign_prose_unknown_section_and_crlf_remain_byte_exact() {
         Some("null"),
         None,
     ] {
-        let snap = RemoteIssueSnapshot {
-            number: 1,
-            node_id: "node".into(),
-            url: url.clone(),
-            state: "OPEN".into(),
-            title: "Foreign title  ".into(),
-            body: body.map(str::to_owned),
-            updated_at: "2026-01-02T00:00:00Z".into(),
-            assignees: vec![],
-            labels: vec![],
-            linked_prs: vec![],
-            sub_issue_numbers: vec![],
-            blocked_by_numbers: vec![],
-        };
-        gh.state.lock().unwrap().issues.insert(1, snap.clone());
+        let mut snap = snapshot(repo, 1, 1);
+        snap.key.id = 9;
+        snap.key.node_id = "node".into();
+        snap.title = "Foreign title  ".into();
+        snap.body = body.map(str::to_owned);
+        gh.state.lock().unwrap().issues.insert((1, 1), snap.clone());
         sync_repository(&mut store, &actor, &gh, repo).unwrap();
         let raw = store.observed_revision(id).unwrap().unwrap();
         assert_eq!(raw.body.as_deref(), body);
@@ -512,4 +553,323 @@ fn foreign_prose_unknown_section_and_crlf_remain_byte_exact() {
         crate::transport::decode_body(&serde_json::json!({"body":null})).unwrap(),
         None
     );
+}
+
+use crate::intake::{ScanBudget, Settlement, observe_graph};
+use crate::{GhCliTransport, GhRunner, IntakeRequest, intake};
+use serde_json::{Value, json};
+#[derive(Default)]
+struct Recording {
+    replies: BTreeMap<String, Vec<u8>>,
+    calls: Mutex<Vec<String>>,
+}
+impl Recording {
+    fn set(&mut self, path: &str, data: Value) {
+        self.replies
+            .insert(path.into(), serde_json::to_vec(&data).unwrap());
+    }
+    fn repo(&mut self, name: &str, id: i64) {
+        self.set(
+            &format!("repos/{name}"),
+            json!({"id":id,"full_name":name,"visibility":"public","default_branch":"main"}),
+        );
+    }
+}
+impl GhRunner for Recording {
+    fn run(&self, args: &[&str], stdin: Option<&[u8]>) -> PtResult<Vec<u8>> {
+        assert_eq!(
+            &args[..5],
+            ["api", "--hostname", "github.com", "--method", "GET"]
+        );
+        assert!(stdin.is_none());
+        assert_eq!(
+            &args[6..10],
+            [
+                "-H",
+                "Accept: application/vnd.github+json",
+                "-H",
+                "X-GitHub-Api-Version: 2022-11-28"
+            ]
+        );
+        let path = args[5];
+        assert!(path.starts_with("repos/"));
+        if path.contains("per_page=100") {
+            assert_eq!(&args[10..], ["--paginate", "--slurp"]);
+        } else {
+            assert_eq!(args.len(), 10);
+        }
+        self.calls.lock().unwrap().push(path.into());
+        self.replies
+            .get(path)
+            .cloned()
+            .ok_or_else(|| PtError::external("fixture endpoint unavailable"))
+    }
+}
+fn rest_issue(repo: &str, n: i64, id: i64) -> Value {
+    json!({"id":id,"number":n,"node_id":format!("I{id}"),"title":"Document setup","html_url":format!("https://github.com/{repo}/issues/{n}"),"repository_url":format!("https://api.github.com/repos/{repo}"),"state":"open","state_reason":null,"body":null,"updated_at":"2026-01-01T00:00:00Z","created_at":"2026-01-01T00:00:00Z","parent_issue_url":null,"labels":[],"assignees":[]})
+}
+#[test]
+fn rest_slurp_decodes_array_and_object_pages_and_rejects_bad_page_two() {
+    let mut runner = Recording::default();
+    runner.repo("org/repo", 7);
+    let path = "repos/org/repo/issues?state=all&per_page=100";
+    let a = rest_issue("org/repo", 1, 100);
+    let b = rest_issue("org/repo", 2, 101);
+    runner.set(path, json!([[a], [b]]));
+    let mut gh = GhCliTransport::new(runner);
+    assert_eq!(gh.list_issues("org/repo", "all").unwrap().len(), 2);
+    for invalid in [
+        json!([]),
+        json!([[a], {}]),
+        json!([[a], [a]]),
+        json!([[a],[{"number":2}]]),
+    ] {
+        gh.runner.set(path, invalid);
+        assert!(gh.list_issues("org/repo", "all").is_err());
+    }
+    gh.runner.set(path, json!([[]]));
+    assert!(gh.list_issues("org/repo", "all").unwrap().is_empty());
+    gh.runner
+        .set(path, json!([{"total_count":2},{"total_count":2}]));
+    assert_eq!(
+        gh.pages::<BTreeMap<String, i64>>("repos/org/repo/issues?state=all")
+            .unwrap()
+            .len(),
+        2
+    );
+}
+#[test]
+fn rest_rejects_pr_invalid_utf8_missing_id_and_numeric_overflow() {
+    let mut runner = Recording::default();
+    runner.repo("org/repo", 7);
+    let mut gh = GhCliTransport::new(runner);
+    let path = "repos/org/repo/issues/1";
+    for (field, val) in [
+        ("pull_request", json!({})),
+        ("id", json!(null)),
+        ("id", json!(u64::MAX)),
+        ("number", json!(2)),
+        ("body", json!(false)),
+        (
+            "repository_url",
+            json!("https://other.invalid/repos/org/repo"),
+        ),
+    ] {
+        let mut v = rest_issue("org/repo", 1, 100);
+        v[field] = val;
+        gh.runner.set(path, v);
+        assert!(gh.fetch_issue("org/repo", 1).is_err());
+    }
+    gh.runner.replies.insert(path.into(), vec![0xff]);
+    assert!(gh.fetch_issue("org/repo", 1).is_err());
+}
+#[test]
+fn rest_keeps_more_than_twenty_labels_assignees_and_timeline_sources() {
+    let mut runner = Recording::default();
+    runner.repo("org/repo", 7);
+    let mut root = rest_issue("org/repo", 1, 100);
+    let mut events = vec![];
+    for n in 1..=24 {
+        root["labels"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"name":format!("label{n}")}));
+        root["assignees"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"login":format!("login{n}")}));
+        let mut pr = rest_issue("org/repo", n, 200 + n);
+        pr["pull_request"] = json!({});
+        events.push(json!({"event":"cross-referenced","source":{"issue":pr}}));
+        runner.set(&format!("repos/org/repo/pulls/{n}"),json!({"id":400+n,"number":n,"base":{"repo":{"id":7,"full_name":"org/repo"}},"head":{"sha":"b".repeat(40)},"html_url":format!("https://github.com/org/repo/pull/{n}"),"state":"open","merged_at":null,"draft":false,"user":{"login":"worker"}}));
+    }
+    events.push(json!({"event":"connected"}));
+    runner.set("repos/org/repo/issues/1", root);
+    runner.set(
+        "repos/org/repo/issues/1/timeline?per_page=100",
+        json!([events]),
+    );
+    let gh = GhCliTransport::new(runner);
+    let s = gh.fetch_issue("org/repo", 1).unwrap();
+    assert_eq!(s.labels.data().unwrap().len(), 24);
+    assert_eq!(s.assignees.data().unwrap().len(), 24);
+    assert_eq!(s.linked_prs.data().unwrap().len(), 24);
+    assert!(s.linked_prs.gap().is_some());
+    assert!(s.blocked_by.gap().is_some());
+}
+#[test]
+fn cross_repo_blocker_uses_issue_id_not_number_or_node() {
+    let mut runner = Recording::default();
+    runner.repo("org/character-studio", 1);
+    runner.repo("org/workbench", 2);
+    runner.set(
+        "repos/org/character-studio/issues/2",
+        rest_issue("org/character-studio", 2, 5),
+    );
+    runner.set(
+        "repos/org/character-studio/issues/2/dependencies/blocked_by?per_page=100",
+        json!([[rest_issue("org/workbench", 348, 6991062935)]]),
+    );
+    let gh = GhCliTransport::new(runner);
+    let snap = gh.fetch_issue("org/character-studio", 2).unwrap();
+    let key = &snap.blocked_by.data().unwrap()[0].issue;
+    assert_eq!(key.id, 6991062935);
+    assert_eq!(key.number, 348);
+    assert_eq!(key.repository.id, 2);
+    assert!(snap.sub_issues.gap().is_some());
+}
+#[test]
+fn inaccessible_renamed_and_reassigned_repositories_fail_closed() {
+    let mut gh = GhCliTransport::new(Recording::default());
+    for bad in [
+        "org",
+        "a/..",
+        "org/repo?x",
+        "-a/r",
+        "org/repo/other",
+        "https://github.com/org/repo",
+        "org/a#1",
+    ] {
+        assert!(gh.repository(bad).is_err());
+    }
+    assert!(gh.runner.calls.lock().unwrap().is_empty());
+    assert!(gh.repository("org/repo").is_err());
+    gh.runner.repo("org/repo", 7);
+    gh.repository("org/repo").unwrap();
+    gh.runner.repo("org/repo", 8);
+    assert!(gh.repository("org/repo").is_err());
+    gh.runner.repo("org/other", 7);
+    assert!(gh.repository("org/other").is_err());
+}
+#[test]
+fn unbound_cross_repo_cycle_is_detected() {
+    let gh = MockGitHub::default();
+    let mut root = snapshot("org/a", 1, 1);
+    let mut other = snapshot("org/b", 2, 1);
+    root.blocked_by = Coverage::Complete(vec![edge("org/b", 2, 1)]);
+    other.blocked_by = Coverage::Complete(vec![edge("org/a", 1, 1)]);
+    root.sub_issues = Coverage::Complete(vec![edge("org/b", 2, 1)]);
+    other.parent = Coverage::Complete(Some(edge("org/a", 1, 1)));
+    gh.state.lock().unwrap().issues = BTreeMap::from([((1, 1), root.clone()), ((2, 1), other)]);
+    let graph = observe_graph(&gh, &[root.key], ScanBudget::default()).unwrap();
+    assert_eq!(graph.dependency_cycles.len(), 1);
+    assert!(graph.hierarchy_cycles.is_empty());
+    assert!(
+        graph
+            .nodes
+            .values()
+            .all(|n| n.settlement == Settlement::Cycle)
+    );
+}
+#[test]
+fn unknown_and_closed_children_are_neither_ready_nor_verified() {
+    let gh = MockGitHub::default();
+    let mut root = snapshot("org/a", 1, 1);
+    let mut child = snapshot("org/b", 2, 1);
+    child.state = IssueState::Closed;
+    child.state_reason = Some("not_planned".into());
+    root.sub_issues = Coverage::Complete(vec![edge("org/b", 2, 1), edge("org/b", 2, 2)]);
+    gh.state.lock().unwrap().issues =
+        BTreeMap::from([((1, 1), root.clone()), ((2, 1), child.clone())]);
+    let graph = observe_graph(&gh, std::slice::from_ref(&root.key), ScanBudget::default()).unwrap();
+    assert_eq!(graph.frontier.len(), 1);
+    assert_eq!(
+        graph.nodes[&child.key.id].settlement,
+        Settlement::ClosedUnverified
+    );
+    assert!(
+        crate::intake::projection(&root, &graph, 1)
+            .unwrap()
+            .0
+            .blocking_count
+            > 0
+    );
+    assert_eq!(
+        observe_graph(&gh, &[root.key], ScanBudget { nodes: 1 })
+            .unwrap()
+            .frontier
+            .len(),
+        2
+    );
+}
+#[test]
+fn intake_scan_is_observe_only_attach_and_create_are_identity_idempotent() {
+    let gh = MockGitHub::default();
+    let actor = sess("worker");
+    let dir = std::env::temp_dir().join(papertiger_core::new_uuid_v7());
+    let db = dir.join("planner.sqlite");
+    let mut root = snapshot("org/a", 1, 1);
+    root.body = Some("Foreign prose".into());
+    let second = snapshot("org/b", 2, 1);
+    gh.state.lock().unwrap().issues = BTreeMap::from([((1, 1), root), ((2, 1), second)]);
+    let scan = IntakeRequest {
+        scan: true,
+        repo: Some("org/a".into()),
+        ..Default::default()
+    };
+    assert_eq!(intake(&gh, &actor, &db, &scan).unwrap().issues.len(), 1);
+    assert!(!db.exists());
+    let (mut store, _) = Store::init(&db).unwrap();
+    store
+        .plan_add(
+            &actor,
+            &NewPlan {
+                slug: "work".into(),
+                title: "Work".into(),
+                intent: String::new(),
+            },
+        )
+        .unwrap();
+    let mut req = IntakeRequest {
+        create: true,
+        plan: Some("work".into()),
+        kind: Some(TaskKind::Feature),
+        issue: Some("org/a#1".into()),
+        ..Default::default()
+    };
+    let head = store.head_commitment().unwrap();
+    req.confirm = intake(&gh, &actor, &db, &req).unwrap().snapshot_digest;
+    assert_eq!(head, store.head_commitment().unwrap());
+    gh.state
+        .lock()
+        .unwrap()
+        .issues
+        .get_mut(&(1, 1))
+        .unwrap()
+        .title = "Updated".into();
+    assert!(intake(&gh, &actor, &db, &req).is_err());
+    assert_eq!(head, store.head_commitment().unwrap());
+    req.confirm = None;
+    req.confirm = intake(&gh, &actor, &db, &req).unwrap().snapshot_digest;
+    let receipt = intake(&gh, &actor, &db, &req).unwrap().admission.unwrap();
+    assert!(!receipt.existing);
+    assert!(
+        intake(&gh, &actor, &db, &req)
+            .unwrap()
+            .admission
+            .unwrap()
+            .existing
+    );
+    let mut attach = IntakeRequest {
+        issue: Some("org/b#1".into()),
+        attach: Some(receipt.seq),
+        ..Default::default()
+    };
+    attach.confirm = intake(&gh, &actor, &db, &attach).unwrap().snapshot_digest;
+    intake(&gh, &actor, &db, &attach).unwrap();
+    assert_eq!(store.show(receipt.seq, 1).unwrap().work_urls.len(), 2);
+    assert_eq!(store.load_task(1).unwrap().title, "Updated");
+    assert_eq!(store.inbox(None, 5).unwrap().ready_count, 0);
+    attach.confirm = None;
+    attach.confirm = intake(&gh, &actor, &db, &attach).unwrap().snapshot_digest;
+    assert!(
+        intake(&gh, &actor, &db, &attach)
+            .unwrap()
+            .admission
+            .unwrap()
+            .existing
+    );
+    assert!(store.audit(true).unwrap().ok);
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
 }

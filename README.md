@@ -46,7 +46,9 @@ Already finished work before opening the planner? Use `papertiger record` to log
 
 ## Collaborating on GitHub (Zero Lock-In)
 
-Run `papertiger sync --repo OWNER/REPO` to fetch observations via `gh` for confirmed issue bindings. Each issue costs a network request. This is a partial view: not all links, labels, or dependencies are visible. Inspect local disagreements with `papertiger conflicts`.
+Run `papertiger sync --repo OWNER/REPO` to fetch observations via `gh` for confirmed issue bindings. This uses GitHub.com REST reads via `gh`: repository identity, issue details, paginated timeline, children and blockers, parent lookup where necessary, and linked pull requests. Traversal includes unbound and cross-repository issues, up to 128 nodes per root. Missing permissions, unknown parents, incomplete graphs and unverified closures do not count as settlement. Inspect local disagreements with `papertiger conflicts`.
+
+Use `papertiger intake OWNER/REPO#N` for observation without a planner, or `papertiger intake --repo OWNER/REPO --scan --state open` for discovery. Neither creates tasks. Add `--attach <id>` or `--create --plan SLUG --kind KIND` to a single issue for a preview, then repeat with `--confirm SNAPSHOT_SHA256` to refetch and admit that exact intent locally. Only an open issue can create a task. Attach never replaces private task text. Imported work remains unreviewed; adopting canonical plain text requires separately curated, matching fields. A closed issue never finishes a task. In MCP use `pt_sync` with `action: "intake"` and the same options as typed arguments.
 
 A refresh retains the observed title, nullable body, remote timestamp and digest separately from local task text. Only a plain body that renders back to exactly the same bytes and fields qualifies as a complete plain projection. That does not grant ownership. Hand-written and form-style Redtape tasks, generated packs, comments, unknown sections and free prose remain observation-only. A Done-check is untrusted text, not a command to run or evidence of success.
 

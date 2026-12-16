@@ -137,3 +137,19 @@ fn pt_sync_rejects_unknown_action_bad_types_and_implicit_approval() {
     assert!(result.contains("Pull only"));
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn intake_requires_one_explicit_target_and_typed_confirmation() {
+    use crate::sync_command;
+    for args in [
+        json!({"action":"intake","issue":"org/repo#0"}),
+        json!({"action":"intake","issue":"org/repo#1","confirm":true}),
+        json!({"action":"intake","repo":"org/repo","scan":true,"attach":"1"}),
+        json!({"action":"sync","issue":"org/repo#1"}),
+        json!({"action":"intake","issue":"org/repo#1","create":true}),
+    ] {
+        assert!(sync_command(&args).is_err());
+    }
+    let cmd=sync_command(&json!({"action":"intake","issue":"org/repo#42","create":true,"plan":"main","kind":"feature"})).unwrap();
+    assert!(matches!(cmd,Command::Intake(req) if req.confirm.is_none() && req.create));
+}

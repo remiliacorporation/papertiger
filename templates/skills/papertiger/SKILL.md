@@ -18,6 +18,7 @@ Local-first SQLite task planner with sub-millisecond FTS5 search, revision-aware
    - Verify evidence freshness: `papertiger evidence verify [<id>]`
 5. **Close honestly**: `papertiger finish <id> "<outcome>" --commit HEAD` (refuses unstarted tasks, empty results, open gates/deps/children, and unresolved blocking conflicts). For retrospective work already landed, use `papertiger record "<title>" --result "<outcome>" --commit HEAD`.
 6. **Multiplayer (zero colleague lock-in)**:
+   - Observe with `papertiger intake OWNER/REPO#N`. Preview an explicit `--attach <id>` or `--create --plan SLUG --kind KIND`, then confirm only the reviewed snapshot. Closed is not verified.
    - `papertiger sync` pulls partial observations for confirmed issues only. After a restore use local `sync --recover` before reviewing remote work. Inspect `papertiger conflicts`. Publication, resolution and public briefs are disabled.
 
 ## Discoverability & Rules

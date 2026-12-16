@@ -285,6 +285,7 @@ pub fn parse_args(raw: &[String]) -> PtResult<ParsedCli> {
         "reference" | "ref" => parse_reference(&mut cur)?,
         "evidence" => parse_evidence(&mut cur)?,
         "share" => parse_share(&mut cur)?,
+        "intake" => parse_intake(&mut cur)?,
         "sync" => parse_sync(&mut cur)?,
         "conflicts" => parse_conflicts(&mut cur)?,
         "resolve" => parse_resolve(&mut cur)?,
@@ -1829,4 +1830,44 @@ fn parse_evidence_authority(s: &str) -> PtResult<EvidenceAuthority> {
             "unknown evidence authority '{other}'; choose trusted_ci, human_attestation, agent_report, or external_observation"
         ))),
     }
+}
+
+fn strict_val<'a>(flag: &str, value: Option<&'a str>, cur: &mut Cursor<'a>) -> PtResult<&'a str> {
+    let raw = take_val(flag, value, cur)?;
+    if raw.trim().is_empty() || raw.starts_with("--") {
+        return Err(PtError::invalid(format!("{flag} requires a value")));
+    }
+    Ok(raw)
+}
+fn parse_intake(cur: &mut Cursor<'_>) -> PtResult<CliAction> {
+    let mut req = papertiger_ops::IntakeRequest::default();
+    while let Some(tok) = cur.next() {
+        let (f, v) = split_flag(tok);
+        match f {
+            "--scan" if v.is_none() && !req.scan => req.scan = true,
+            "--create" if v.is_none() && !req.create => req.create = true,
+            "--adopt-plain" if v.is_none() && !req.adopt_plain => req.adopt_plain = true,
+            "--repo" if req.repo.is_none() => req.repo = Some(strict_val(f, v, cur)?.into()),
+            "--plan" if req.plan.is_none() => req.plan = Some(strict_val(f, v, cur)?.into()),
+            "--state" if req.state.is_none() => req.state = Some(strict_val(f, v, cur)?.into()),
+            "--confirm" if req.confirm.is_none() => {
+                req.confirm = Some(strict_val(f, v, cur)?.into())
+            }
+            "--attach" if req.attach.is_none() => {
+                req.attach = Some(parse_task_selector(strict_val(f, v, cur)?)?)
+            }
+            "--parent" if req.parent.is_none() => {
+                req.parent = Some(parse_task_selector(strict_val(f, v, cur)?)?)
+            }
+            "--kind" if req.kind.is_none() => {
+                req.kind = Some(TaskKind::parse_assignable(strict_val(f, v, cur)?)?)
+            }
+            locator if !locator.starts_with('-') && req.issue.is_none() => {
+                req.issue = Some(locator.into())
+            }
+            _ => return Err(PtError::invalid("unexpected or repeated intake argument")),
+        }
+    }
+    req.validate()?;
+    Ok(CliAction::Ops(Command::Intake(Box::new(req))))
 }
