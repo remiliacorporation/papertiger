@@ -509,32 +509,11 @@ fn render_agent(outcome: &Outcome) -> String {
                 );
             }
         }
-        Outcome::Share(s) => {
-            let mode = if s.dry_run { "dry-run " } else { "" };
-            let _ = writeln!(
-                out,
-                "{mode}share {} -> {} shared, {} private skipped, {} ops queued",
-                s.repository,
-                s.shared.len(),
-                s.skipped_private.len(),
-                s.enqueued_ops
-            );
-            for item in &s.shared {
-                let _ = writeln!(out, "  [{}] {} {}", item.action, item.handle, item.title);
-            }
-        }
         Outcome::Sync(s) => {
             let _ = writeln!(
                 out,
-                "sync {}: created={} updated={} linked={} merged={} imported={} conflicts={} obs={}",
-                s.repository,
-                s.created_issues,
-                s.updated_issues,
-                s.linked_relations,
-                s.merged_from_remote,
-                s.imported_subtasks,
-                s.conflicts_detected,
-                s.observations_updated
+                "pull {}: conflicts={} obs={}",
+                s.repository, s.conflicts_detected, s.observations_updated
             );
             for w in &s.warnings {
                 let _ = writeln!(out, "  warn: {w}");
@@ -552,18 +531,6 @@ fn render_agent(outcome: &Outcome) -> String {
                     c.conflict_id, c.field, c.invalidates_proofs, c.local_value, c.remote_value
                 );
             }
-        }
-        Outcome::ConflictResolved(c) => {
-            let _ = writeln!(
-                out,
-                "resolved {} ({}) -> {}",
-                c.conflict_id,
-                c.field,
-                c.resolution.as_deref().unwrap_or("resolved")
-            );
-        }
-        Outcome::PublicBrief(md) => {
-            out.push_str(md);
         }
         Outcome::Route(r) => {
             let _ = writeln!(

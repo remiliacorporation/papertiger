@@ -2,187 +2,30 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use papertiger_core::{
-    AcceptanceCriterion, ErrorCode, Priority, ProvenanceSource, PtError, PtResult, SessionInfo,
-    TaskKind, work::ObservedPr,
+    ErrorCode, Priority, ProvenanceSource, PtError, PtResult, SessionInfo, TaskKind, WorkBinding,
+    render_github_markdown, work::ObservedPr,
 };
 use papertiger_store::Store;
 use papertiger_store::mutate::{FinishTask, NewPlan, NewTask, TaskEdit};
 
-use crate::sync::{share_subtree, sync_repository};
-use crate::transport::{GitHubTransport, RemoteIssueRef, RemoteIssueSnapshot};
+use crate::sync::sync_repository;
+use crate::transport::{GitHubTransport, RemoteIssueSnapshot};
 
+#[derive(Default)]
 struct MockState {
-    next_number: i64,
     issues: BTreeMap<i64, RemoteIssueSnapshot>,
-    sub_links: Vec<(i64, i64)>,
-    blocked_links: Vec<(i64, i64)>,
-    drop_after_create_once: bool,
 }
-
+#[derive(Default)]
 struct MockGitHub {
     state: Mutex<MockState>,
 }
-
-impl MockGitHub {
-    fn new() -> Self {
-        Self {
-            state: Mutex::new(MockState {
-                next_number: 1,
-                issues: BTreeMap::new(),
-                sub_links: Vec::new(),
-                blocked_links: Vec::new(),
-                drop_after_create_once: false,
-            }),
-        }
-    }
-
-    fn number_for_node(st: &MockState, node_id: &str) -> Option<i64> {
-        st.issues
-            .values()
-            .find(|i| i.node_id == node_id)
-            .map(|i| i.number)
-    }
-}
-
 impl GitHubTransport for MockGitHub {
-    fn create_issue(
-        &self,
-        repo: &str,
-        title: &str,
-        body: &str,
-        labels: &[String],
-    ) -> PtResult<RemoteIssueRef> {
-        let mut st = self.state.lock().unwrap();
-        let num = st.next_number;
-        st.next_number += 1;
-        let node_id = format!("I_node_{num}");
-        let url = format!("https://github.com/{repo}/issues/{num}");
-        st.issues.insert(
-            num,
-            RemoteIssueSnapshot {
-                number: num,
-                node_id: node_id.clone(),
-                url: url.clone(),
-                state: "OPEN".into(),
-                title: title.to_owned(),
-                body: body.to_owned(),
-                assignees: vec![],
-                labels: labels.to_vec(),
-                linked_prs: vec![],
-                blocked_by_numbers: vec![],
-                sub_issue_numbers: vec![],
-            },
-        );
-        // Simulate a network timeout AFTER GitHub persisted the issue!
-        if st.drop_after_create_once {
-            st.drop_after_create_once = false;
-            return Err(PtError::external("simulated connection reset after POST"));
-        }
-        Ok(RemoteIssueRef {
-            number: num,
-            node_id,
-            url,
-        })
-    }
-
-    fn update_issue(
-        &self,
-        _repo: &str,
-        number: i64,
-        title: &str,
-        body: &str,
-    ) -> PtResult<RemoteIssueRef> {
-        let mut st = self.state.lock().unwrap();
-        let issue = st
-            .issues
-            .get_mut(&number)
-            .ok_or_else(|| PtError::not_found(format!("issue #{number} missing")))?;
-        issue.title = title.to_owned();
-        issue.body = body.to_owned();
-        Ok(RemoteIssueRef {
-            number: issue.number,
-            node_id: issue.node_id.clone(),
-            url: issue.url.clone(),
-        })
-    }
-
     fn fetch_issue(&self, _repo: &str, number: i64) -> PtResult<RemoteIssueSnapshot> {
         let st = self.state.lock().unwrap();
         st.issues
             .get(&number)
             .cloned()
             .ok_or_else(|| PtError::not_found(format!("issue #{number} missing")))
-    }
-
-    fn list_sub_issues(
-        &self,
-        _repo: &str,
-        parent_number: i64,
-    ) -> PtResult<Vec<RemoteIssueSnapshot>> {
-        let st = self.state.lock().unwrap();
-        let parent = st.issues.get(&parent_number);
-        let nums: Vec<i64> = parent
-            .map(|p| p.sub_issue_numbers.clone())
-            .unwrap_or_default();
-        Ok(nums
-            .iter()
-            .filter_map(|n| st.issues.get(n).cloned())
-            .collect())
-    }
-
-    fn link_sub_issue(
-        &self,
-        _repo: &str,
-        parent_node_id: &str,
-        child_node_id: &str,
-    ) -> PtResult<()> {
-        let mut st = self.state.lock().unwrap();
-        if let (Some(p), Some(c)) = (
-            Self::number_for_node(&st, parent_node_id),
-            Self::number_for_node(&st, child_node_id),
-        ) {
-            st.sub_links.push((p, c));
-            if let Some(parent) = st.issues.get_mut(&p)
-                && !parent.sub_issue_numbers.contains(&c)
-            {
-                parent.sub_issue_numbers.push(c);
-            }
-        }
-        Ok(())
-    }
-
-    fn add_blocked_by(
-        &self,
-        _repo: &str,
-        issue_node_id: &str,
-        blocker_node_id: &str,
-    ) -> PtResult<()> {
-        let mut st = self.state.lock().unwrap();
-        if let (Some(i), Some(b)) = (
-            Self::number_for_node(&st, issue_node_id),
-            Self::number_for_node(&st, blocker_node_id),
-        ) {
-            st.blocked_links.push((i, b));
-            if let Some(issue) = st.issues.get_mut(&i)
-                && !issue.blocked_by_numbers.contains(&b)
-            {
-                issue.blocked_by_numbers.push(b);
-            }
-        }
-        Ok(())
-    }
-
-    fn search_issue_by_title(&self, _repo: &str, title: &str) -> PtResult<Option<RemoteIssueRef>> {
-        let st = self.state.lock().unwrap();
-        Ok(st
-            .issues
-            .values()
-            .find(|i| i.title == title)
-            .map(|i| RemoteIssueRef {
-                number: i.number,
-                node_id: i.node_id.clone(),
-                url: i.url.clone(),
-            }))
     }
 }
 
@@ -305,23 +148,71 @@ fn hostile_zero_lock_in_multiplayer_acceptance_suite() {
         )
         .unwrap();
 
-    // 2. Share subtree: selects 10 public tasks, skips 2 private ones
-    let share = share_subtree(&mut store, &onno, root, repo, false).unwrap();
-    assert_eq!(share.shared.len(), 10);
-    assert_eq!(share.skipped_private.len(), 2);
-
-    // 3. Inject mid-flight network drop on first create_issue, verify resumable idempotency!
-    let gh = MockGitHub::new();
-    gh.state.lock().unwrap().drop_after_create_once = true;
-    let dropped = sync_repository(&mut store, &onno, &gh, repo);
-    assert!(dropped.is_err());
-
-    // Resume sync: must reconcile issue #1 without creating a duplicate!
-    let synced = sync_repository(&mut store, &onno, &gh, repo).unwrap();
-    assert_eq!(gh.state.lock().unwrap().issues.len(), 10);
-    assert_eq!(synced.created_issues, 10);
-    assert!(synced.linked_relations >= 10); // 9 sub-issue links + 1 blocked_by link
-
+    let entries = store.collect_shareable_subtree(root).unwrap();
+    assert_eq!(entries.iter().filter(|(_, included)| !included).count(), 2);
+    let gh = MockGitHub::default();
+    for (idx, (seq, _)) in entries
+        .into_iter()
+        .filter(|(_, included)| *included)
+        .enumerate()
+    {
+        let contract = store.build_contract_from_task(seq).unwrap();
+        let record = store.bind_task_to_work_item(&onno, seq, &contract).unwrap();
+        let number = idx as i64 + 1;
+        let node_id = format!("node_{number}");
+        let url = format!("https://github.com/{repo}/issues/{number}");
+        store
+            .upsert_work_binding(&WorkBinding {
+                work_uid: record.work_uid,
+                backend: "github".into(),
+                repository: repo.into(),
+                remote_node_id: Some(node_id.clone()),
+                remote_number: Some(number),
+                remote_url: Some(url.clone()),
+                base_revision: record.revision_digest,
+            })
+            .unwrap();
+        gh.state.lock().unwrap().issues.insert(
+            number,
+            RemoteIssueSnapshot {
+                number,
+                node_id,
+                url,
+                state: "OPEN".into(),
+                body: render_github_markdown(&contract).unwrap(),
+                title: contract.title,
+                assignees: vec![],
+                labels: vec![],
+                linked_prs: vec![],
+                blocked_by_numbers: if number == 3 { vec![2] } else { vec![] },
+                sub_issue_numbers: if number == 1 {
+                    (2..=10).collect()
+                } else {
+                    vec![]
+                },
+            },
+        );
+    }
+    let root_item = store.get_work_item_for_task(root).unwrap().unwrap();
+    let queued = store
+        .enqueue_sync_outbox(&papertiger_store::work_store::NewOutboxOp {
+            work_uid: root_item.work_uid,
+            backend: "github".into(),
+            repository: repo.into(),
+            op_kind: "create_issue".into(),
+            expected_revision: root_item.revision_digest,
+            payload_json: "{}".into(),
+        })
+        .unwrap();
+    for _ in 0..2 {
+        let report = sync_repository(&mut store, &onno, &gh, repo).unwrap();
+        assert_eq!(report.observations_updated, 10);
+        assert_eq!(report.conflicts_detected, 0);
+        assert_eq!(
+            store.list_pending_outbox("github", repo).unwrap(),
+            std::slice::from_ref(&queued)
+        );
+    }
     // Verify ZERO Papertiger markup, handles, or private notes leaked to any GitHub issue!
     {
         let st = gh.state.lock().unwrap();
@@ -411,30 +302,33 @@ fn hostile_zero_lock_in_multiplayer_acceptance_suite() {
         )
         .unwrap();
 
-    // 5. Reconnect and sync!
+    let before = gh.state.lock().unwrap().issues.clone();
     let report = sync_repository(&mut store, &onno, &gh, repo).unwrap();
-    assert_eq!(report.imported_subtasks, 1, "Maya's sub-issue #99 imported");
+    assert_eq!(gh.state.lock().unwrap().issues, before);
     assert!(
-        report.conflicts_detected >= 2,
-        "outcome conflict + dep cycle conflict"
+        store
+            .find_binding_by_remote_number("github", repo, 99)
+            .unwrap()
+            .is_none()
     );
-
-    // Verify disjoint merge on issue #2 converged cleanly with BOTH Onno's title AND Maya's acceptance!
-    let i2_after = gh.state.lock().unwrap().issues.get(&2).unwrap().clone();
-    assert_eq!(i2_after.title, "Public milestone 1 (zero-copy)");
-    assert!(i2_after.body.contains("Handle EOF cleanly"));
+    assert!(report.conflicts_detected >= 3);
+    assert!(
+        store
+            .list_work_conflicts(false)
+            .unwrap()
+            .iter()
+            .any(|c| c.field == "dependencies")
+    );
     let rec2 = store
         .get_work_item_for_task(public_children[0])
         .unwrap()
         .unwrap();
+    assert_eq!(rec2.contract.title, "Public milestone 1");
+    assert!(rec2.contract.acceptance.is_empty());
     assert_eq!(
-        rec2.contract.acceptance,
-        vec![AcceptanceCriterion {
-            text: "Handle EOF cleanly".into(),
-            checked: false
-        }]
+        store.load_task(public_children[0]).unwrap().title,
+        "Public milestone 1 (zero-copy)"
     );
-
     // Verify external PR #105 appears in local `inbox().ready_to_review`!
     let inbox = store.inbox(None, 5).unwrap();
     assert!(
@@ -489,7 +383,7 @@ fn leak_guard_refuses_private_handle_or_path_before_share() {
             &NewTask {
                 plan: Some("leak".into()),
                 parent_seq: None,
-                title: "Fix F-441 regression".into(),
+                title: format!("Fix {}-{} regression", 'F', 123),
                 intent: "Depends on internal handle".into(),
                 kind: TaskKind::Bug,
                 priority: Priority::Now,
@@ -502,6 +396,12 @@ fn leak_guard_refuses_private_handle_or_path_before_share() {
         .seq
         .unwrap();
 
-    let err = share_subtree(&mut store, &onno, seq, "org/repo", false).unwrap_err();
+    let err = store.build_contract_from_task(seq).unwrap_err();
+    assert!(
+        store
+            .list_pending_outbox("github", "org/repo")
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(err.code, ErrorCode::LeakRefused);
 }

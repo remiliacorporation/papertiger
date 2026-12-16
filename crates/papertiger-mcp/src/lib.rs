@@ -234,15 +234,13 @@ fn handle_tools_list() -> Value {
             },
             {
                 "name": "pt_sync",
-                "description": "Sync shared work contracts with GitHub Issues/PRs, or list open conflicts (`action=conflicts`).",
+                "description": "Pull GitHub observations only (default) or list local conflicts. Sharing is disabled.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "action": { "type": "string", "enum": ["sync", "share", "conflicts"] },
-                        "id": { "type": "string" },
-                        "repo": { "type": "string" },
-                        "dry_run": { "type": "boolean" }
-                    }
+                        "action": { "type": "string", "enum": ["sync", "conflicts"], "default":"sync" },
+                        "repo": { "type": "string" }
+                    },"additionalProperties":false
                 }
             }
         ]
@@ -392,23 +390,32 @@ fn dispatch_tool(ctx: &AppContext, name: &str, args: &Value) -> PtResult<String>
             }
         }
         "pt_sync" => {
-            let action = str_arg(args, "action").unwrap_or_else(|| "sync".into());
-            match action.as_str() {
-                "conflicts" => Command::Conflicts {
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Args {
+                #[serde(default)]
+                action: Action,
+                #[serde(default)]
+                repo: Option<String>,
+            }
+            #[derive(Default, serde::Deserialize)]
+            #[serde(rename_all = "snake_case")]
+            enum Action {
+                #[default]
+                Sync,
+                Conflicts,
+            }
+            if !args.is_object() || args.get("repo").is_some_and(|v| !v.is_string()) {
+                return Err(PtError::invalid("invalid pt_sync arguments"));
+            }
+            let Args { action, repo } = serde_json::from_value(args.clone())
+                .map_err(|_| PtError::invalid("pt_sync accepts sync (pull only) or conflicts"))?;
+            match action {
+                Action::Conflicts if repo.is_none() => Command::Conflicts {
                     include_resolved: false,
                 },
-                "share" => {
-                    let id = str_arg(args, "id")
-                        .ok_or_else(|| PtError::invalid("pt_sync action='share' requires 'id'"))?;
-                    Command::Share {
-                        seq: parse_task_selector(&id)?,
-                        repo: str_arg(args, "repo"),
-                        dry_run: bool_arg(args, "dry_run").unwrap_or(false),
-                    }
-                }
-                _ => Command::Sync {
-                    repo: str_arg(args, "repo"),
-                },
+                Action::Conflicts => return Err(PtError::invalid("unexpected repo for conflicts")),
+                Action::Sync => Command::Sync { repo },
             }
         }
         other => {

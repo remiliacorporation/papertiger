@@ -4,7 +4,7 @@
 
 Long-running engineering work outlives any single chat window, branch, or terminal session. Markdown TODO lists go stale, issue trackers force online round-trips for every small decision, and agent sessions lose track of what was actually verified versus what was merely attempted.
 
-Papertiger keeps your plan in a single local SQLite database (`state/papertiger.sqlite`) shared automatically across Git worktrees and companion repositories. It runs as one self-contained Rust binary with no server, no background daemon, and no cloud account required—and when you are ready to collaborate, it projects selected tasks onto ordinary GitHub Issues and PRs that teammates can work with normally without ever installing Papertiger.
+Papertiger keeps your plan in a single local SQLite database (`state/papertiger.sqlite`) shared automatically across Git worktrees and companion repositories. It runs as one self-contained Rust binary with no server, no background daemon, and no cloud account required.
 
 ---
 
@@ -13,7 +13,7 @@ Papertiger keeps your plan in a single local SQLite database (`state/papertiger.
 - **Built for real multi-session and multi-worktree work:** One canonical database per project automatically serves every linked Git worktree and routed companion repository, with atomic task claiming (`claim --next`) and lease expiry so parallel agents do not step on each other.
 - **Evidence that stays honest after code changes:** Closing work (`finish`) refuses unstarted tasks, blank outcomes, open gates, unfinished children, and unresolved remote conflicts. Verification evidence can point to hashed files, recorded notes, Git commits, or PRs—and `evidence verify` checks `git diff` against declared files to flag stale proofs after later commits.
 - **Sub-millisecond reads and hybrid search:** Materialized task and plan summaries make `orient` and `inbox` instant even on databases with thousands of tasks. `find` combines exact handle/commit/URL/tag lookups, dual SQLite FTS5 indexes with code-aware tokenization (`CamelCase`, `snake_case`, file paths), typo fallback, and graph-proximity ranking (`--near`).
-- **Multiplayer without tool lock-in:** `share` publishes chosen task subtrees to GitHub as clean, standard Issues, sub-issues, and `blocked_by` dependencies—checked automatically to prevent private task handles, local file paths, or internal notes from leaking. Teammates edit Issues and open PRs on GitHub as usual; `sync` reconciles changes via 3-way merge, imports teammate-created sub-issues, surfaces PRs in your local `inbox`, and flags real conflicts instead of silently overwriting anyone's edits.
+- **GitHub observations:** Explicit `sync` refreshes local observations of previously linked issues. It never writes to GitHub.
 - **Low token overhead for coding agents:** Compact `--format agent` views, subtree-bounded `brief` output, on-demand command/schema lookup (`commands`, `schema`), a fast native Rust `SessionStart` hook, and a built-in stdio MCP server (`papertiger mcp`) keep context windows lean across Claude Code, Codex, Antigravity, Pi, OpenCode, and Cursor.
 - **Minimal footprint:** Single native Rust binary, `#![forbid(unsafe_code)]`, and three direct external dependencies (`rusqlite`, `serde`, `serde_json`).
 
@@ -46,28 +46,9 @@ Already finished work before opening the planner? Use `papertiger record` to log
 
 ## Collaborating on GitHub (Zero Lock-In)
 
-When part of your local plan belongs in a shared repository, publish only that subtree via the GitHub CLI (`gh`):
+Run `papertiger sync --repo OWNER/REPO` to fetch observations via `gh` for existing issue bindings. Each issue costs a network request. This is a partial view: not all links, labels, or dependencies are visible. Inspect local disagreements with `papertiger conflicts`.
 
-```bash
-# Preview the clean public issues that will be created (private probes and local tags are skipped)
-papertiger share G-1 --dry-run
-
-# Queue publication and synchronize with GitHub Issues and PRs
-papertiger share G-1
-papertiger sync
-
-# Review incoming teammate PRs, edits, and any 3-way merge conflicts
-papertiger inbox
-papertiger conflicts
-papertiger resolve <conflict-id> take_remote
-
-# Generate a self-contained public brief for a collaborator or external worker
-papertiger public-brief F-1
-```
-
-Colleagues never see Papertiger markup or internal task IDs in GitHub issues. Everything they edit or open on GitHub reconciles cleanly back into your local planner on the next `papertiger sync`.
-
----
+Refresh never drains queued work, changes task prose, imports children or updates GitHub. `share`, `resolve` and `public-brief` are disabled during the publication safety transition. Keep manual changes on GitHub; a read followed by a write cannot guarantee that nobody else edited the issue in between.
 
 ## Installation & Agent Harnesses
 
@@ -122,7 +103,7 @@ Papertiger is organized into seven role-bounded Rust crates enforced automatical
 | `papertiger-core` | `core` | Domain types, pure-Rust SHA-256, RFC 3339 / UUIDv7, code-aware tokenizer, leak guard, 3-way merge |
 | `papertiger-store` | `store` | SQLite WAL + dual FTS5 storage, v14→v15 migration, write guards, projections, search, audit, backup |
 | `papertiger-git` | `adapter` | Zero-subprocess `.git` / worktree / route discovery and Git commit/diff plumbing |
-| `papertiger-github` | `adapter` | `gh` CLI transport, crash-resumable outbox, 3-way reconciliation, collaborator sub-issue import |
+| `papertiger-github` | `adapter` | Pull-only `gh` CLI transport and observations |
 | `papertiger-ops` | `verbs` | Unified verb catalog (`commands` / `schema`), session metadata, dispatcher, output formatters |
 | `papertiger-mcp` | `transport` | Synchronous stdio JSON-RPC 2.0 MCP server over `papertiger-ops` |
 | `papertiger-cli` | `bin` | Single CLI binary, native `hook session-start`, and self-contained `install` |

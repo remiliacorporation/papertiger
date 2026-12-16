@@ -1,17 +1,17 @@
 //! Persistent multiplayer work contracts, bindings, base revisions, remote observations,
-//! explicit 3-way conflicts, and crash-resumable sync outbox.
+//! conflicts and inert legacy outbox.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::VecDeque;
 
 use papertiger_core::{
-    AcceptanceCriterion, PtError, PtResult, SessionInfo, TaskKind, VerificationSpec, WorkBinding,
+    AcceptanceCriterion, PtError, PtResult, SessionInfo, VerificationSpec, WorkBinding,
     WorkConflict, WorkContract, WorkObservation, WorkRevision, new_uuid_v7, now_rfc3339,
     work::WORK_CONTRACT_SCHEMA,
 };
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
-use crate::mutate::{append_event, load_task_core, refresh_tasks_and_plans, upsert_session};
+use crate::mutate::{append_event, load_task_core, upsert_session};
 use crate::{Store, map_sql_err, write_guard};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -659,89 +659,6 @@ impl Store {
             .map_err(map_sql_err)
     }
 
-    pub fn resolve_work_conflict(
-        &mut self,
-        session: &SessionInfo,
-        conflict_id: &str,
-        resolution: &str,
-    ) -> PtResult<WorkConflict> {
-        self.ensure_work_writable()?;
-        let res = resolution.trim();
-        if !matches!(res, "keep_local" | "take_remote" | "merged") {
-            return Err(PtError::invalid(format!(
-                "invalid conflict resolution '{res}'; choose keep_local, take_remote, or merged"
-            )));
-        }
-        let now = now_rfc3339();
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(map_sql_err)?;
-        upsert_session(&tx, session, &now)?;
-
-        let existing: WorkConflict = tx
-            .prepare_cached(
-                "SELECT conflict_id, work_uid, field, base_value, local_value, remote_value, invalidates_proofs, resolution, detected_at
-                 FROM work_conflicts WHERE conflict_id=?1",
-            )
-            .map_err(map_sql_err)?
-            .query_row([conflict_id], |r| {
-                Ok(WorkConflict {
-                    conflict_id: r.get(0)?,
-                    work_uid: r.get(1)?,
-                    field: r.get(2)?,
-                    base_value: r.get(3)?,
-                    local_value: r.get(4)?,
-                    remote_value: r.get(5)?,
-                    invalidates_proofs: r.get::<_, i64>(6)? != 0,
-                    resolution: r.get(7)?,
-                    detected_at: r.get(8)?,
-                })
-            })
-            .optional()
-            .map_err(map_sql_err)?
-            .ok_or_else(|| PtError::not_found(format!("conflict '{conflict_id}' not found")))?;
-
-        tx.execute(
-            "UPDATE work_conflicts SET resolution=?1, resolved_at=?2 WHERE conflict_id=?3",
-            params![res, now, conflict_id],
-        )
-        .map_err(map_sql_err)?;
-
-        let task_seq: Option<i64> = tx
-            .prepare_cached(
-                "SELECT t.seq FROM task_work_bindings twb JOIN tasks t ON t.task_id=twb.task_id WHERE twb.work_uid=?1",
-            )
-            .map_err(map_sql_err)?
-            .query_row([&existing.work_uid], |r| r.get(0))
-            .optional()
-            .map_err(map_sql_err)?;
-
-        let payload = serde_json::json!({
-            "conflict_id": conflict_id,
-            "field": existing.field,
-            "resolution": res,
-        });
-        append_event(
-            &tx,
-            &now,
-            &session.actor,
-            "work",
-            None,
-            None,
-            task_seq,
-            None,
-            "conflict_resolve",
-            Some(res),
-            Some(&payload),
-        )?;
-        tx.commit().map_err(map_sql_err)?;
-
-        let mut updated = existing;
-        updated.resolution = Some(res.to_owned());
-        Ok(updated)
-    }
-
     pub fn enqueue_sync_outbox(&mut self, op: &NewOutboxOp) -> PtResult<SyncOutboxEntry> {
         self.ensure_work_writable()?;
         let now = now_rfc3339();
@@ -817,177 +734,5 @@ impl Store {
             .map_err(map_sql_err)?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .map_err(map_sql_err)
-    }
-
-    pub fn mark_outbox_state(
-        &mut self,
-        operation_id: &str,
-        state: &str,
-        remote_receipt: Option<&str>,
-    ) -> PtResult<()> {
-        self.ensure_work_writable()?;
-        let now = now_rfc3339();
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(map_sql_err)?;
-        tx.execute(
-            "UPDATE sync_outbox SET state=?1, attempts=attempts+1, remote_receipt=COALESCE(?2, remote_receipt), updated_at=?3
-             WHERE operation_id=?4",
-            params![state, remote_receipt, now, operation_id],
-        )
-        .map_err(map_sql_err)?;
-        tx.commit().map_err(map_sql_err)?;
-        Ok(())
-    }
-
-    /// Update a bound local task's title/intent after an honest 3-way remote merge.
-    pub fn apply_remote_task_updates(
-        &mut self,
-        session: &SessionInfo,
-        seq: i64,
-        title: &str,
-        intent: &str,
-    ) -> PtResult<()> {
-        self.ensure_work_writable()?;
-        let now = now_rfc3339();
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(map_sql_err)?;
-        upsert_session(&tx, session, &now)?;
-        let cur = load_task_core(&tx, seq)?;
-        tx.execute(
-            "UPDATE tasks SET title=?1, intent=?2, updated_at=?3 WHERE task_id=?4",
-            params![title.trim(), intent.trim(), now, cur.task_id],
-        )
-        .map_err(map_sql_err)?;
-        let payload = serde_json::json!({ "title": title.trim(), "source": "remote_sync" });
-        append_event(
-            &tx,
-            &now,
-            &session.actor,
-            "task",
-            Some(cur.task_id),
-            Some(&cur.plan_slug),
-            Some(seq),
-            None,
-            "remote_sync",
-            None,
-            Some(&payload),
-        )?;
-        let affected = BTreeSet::from([cur.task_id]);
-        refresh_tasks_and_plans(&tx, &affected, &[cur.plan_id], &[cur.task_id])?;
-        tx.commit().map_err(map_sql_err)?;
-        Ok(())
-    }
-
-    /// Import a brand-new sub-issue created directly on GitHub by a colleague who does not use Papertiger.
-    pub fn import_remote_subtask(
-        &mut self,
-        session: &SessionInfo,
-        parent_seq: i64,
-        contract: &WorkContract,
-        binding: &WorkBinding,
-    ) -> PtResult<i64> {
-        self.ensure_work_writable()?;
-        contract.validate_public()?;
-        let now = now_rfc3339();
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(map_sql_err)?;
-        upsert_session(&tx, session, &now)?;
-        let parent = load_task_core(&tx, parent_seq)?;
-        let seq: i64 = tx
-            .prepare_cached("SELECT COALESCE(MAX(seq), 0) + 1 FROM tasks")
-            .map_err(map_sql_err)?
-            .query_row([], |r| r.get(0))
-            .map_err(map_sql_err)?;
-
-        let kind = if contract.kind == TaskKind::Work {
-            TaskKind::Change
-        } else {
-            contract.kind
-        };
-
-        tx.execute(
-            "INSERT INTO tasks (seq, plan_id, parent_id, title, intent, kind, status, priority, created_at, updated_at)
-             VALUES (?1,?2,?3,?4,?5,?6,'proposed','next',?7,?7)",
-            params![
-                seq,
-                parent.plan_id,
-                parent.task_id,
-                contract.title.trim(),
-                contract.outcome.trim(),
-                kind.as_str(),
-                now
-            ],
-        )
-        .map_err(map_sql_err)?;
-        let task_id = tx.last_insert_rowid();
-
-        let def_dig = contract.definition_digest();
-        let acc_dig = contract.acceptance_digest();
-        let rev_dig = contract.revision_digest();
-        let cjson = serde_json::to_string(contract)?;
-
-        tx.execute(
-            "INSERT INTO work_items (work_uid, authority_kind, title, contract_json, definition_digest, acceptance_digest, revision_digest, created_at, updated_at)
-             VALUES (?1,'github',?2,?3,?4,?5,?6,?7,?7)",
-            params![contract.uid, contract.title, cjson, def_dig, acc_dig, rev_dig, now],
-        )
-        .map_err(map_sql_err)?;
-        tx.execute(
-            "INSERT INTO task_work_bindings (task_id, work_uid, bound_at) VALUES (?1,?2,?3)",
-            params![task_id, contract.uid, now],
-        )
-        .map_err(map_sql_err)?;
-        tx.execute(
-            "INSERT INTO work_bindings (work_uid, backend, repository, remote_node_id, remote_number, remote_url, base_revision, updated_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
-            params![
-                binding.work_uid,
-                binding.backend,
-                binding.repository,
-                binding.remote_node_id,
-                binding.remote_number,
-                binding.remote_url,
-                binding.base_revision,
-                now
-            ],
-        )
-        .map_err(map_sql_err)?;
-        tx.execute(
-            "INSERT OR IGNORE INTO work_revisions (revision_digest, work_uid, contract_json, source, observed_at)
-             VALUES (?1,?2,?3,'github',?4)",
-            params![rev_dig, contract.uid, cjson, now],
-        )
-        .map_err(map_sql_err)?;
-
-        let payload = serde_json::json!({
-            "work_uid": contract.uid,
-            "remote_number": binding.remote_number,
-            "remote_url": binding.remote_url,
-            "imported_from": binding.backend,
-        });
-        append_event(
-            &tx,
-            &now,
-            &session.actor,
-            "task",
-            Some(task_id),
-            Some(&parent.plan_slug),
-            Some(seq),
-            None,
-            "remote_import",
-            None,
-            Some(&payload),
-        )?;
-
-        let affected = BTreeSet::from([task_id, parent.task_id]);
-        refresh_tasks_and_plans(&tx, &affected, &[parent.plan_id], &[task_id])?;
-        tx.commit().map_err(map_sql_err)?;
-        Ok(seq)
     }
 }

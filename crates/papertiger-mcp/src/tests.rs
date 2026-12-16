@@ -108,3 +108,21 @@ fn mcp_initialize_tools_and_resources_work_end_to_end() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn pt_sync_rejects_unknown_action_bad_types_and_implicit_approval() {
+    let (ctx, dir) = temp_ctx("pull");
+    for args in [
+        json!({"action":"typo"}),
+        json!({"action":0}),
+        json!({"repo":null}),
+        json!({"apply":true}),
+        json!({"dry_run":false}),
+        json!({"action":"share","id":"1"}),
+    ] {
+        assert!(crate::dispatch_tool(&ctx, "pt_sync", &args).is_err());
+    }
+    let result = crate::dispatch_tool(&ctx, "pt_sync", &json!({"repo":"org/repo"})).unwrap();
+    assert!(result.contains("Pull only"));
+    std::fs::remove_dir_all(dir).unwrap();
+}

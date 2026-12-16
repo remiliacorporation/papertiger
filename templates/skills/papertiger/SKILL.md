@@ -18,9 +18,7 @@ Local-first SQLite task planner with sub-millisecond FTS5 search, revision-aware
    - Verify evidence freshness: `papertiger evidence verify [<id>]`
 5. **Close honestly**: `papertiger finish <id> "<outcome>" --commit HEAD` (refuses unstarted tasks, empty results, open gates/deps/children, and unresolved blocking conflicts). For retrospective work already landed, use `papertiger record "<title>" --result "<outcome>" --commit HEAD`.
 6. **Multiplayer (zero colleague lock-in)**:
-   - Publish clean native GitHub Issues: `papertiger share <id> [--dry-run]` (never leaks local handles, private notes, or probes)
-   - Reconcile remote colleague/PR edits: `papertiger sync`, inspect `papertiger conflicts`, resolve via `papertiger resolve <conflict-id> <keep_local|take_remote|merged>`
-   - Self-contained worker brief: `papertiger public-brief <id>`
+   - `papertiger sync` pulls partial observations for linked issues only. Inspect `papertiger conflicts`. Publication, resolution and public briefs are disabled.
 
 ## Discoverability & Rules
 

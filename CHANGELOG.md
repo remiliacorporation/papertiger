@@ -6,6 +6,8 @@ All notable user-visible changes are documented here. Papertiger follows
 
 ## [Unreleased]
 
+- GitHub refresh is pull-only. Removed automatic sends, title adoption, child imports and task text rewrites. Publication, public briefs and conflict resolution are disabled pending explicit review safeguards.
+
 ## [2.0.0] - 2026-12-12
 
 Papertiger 2.0 is a ground-up rebuild into a seven-crate modular Rust workspace (`papertiger-core`, `papertiger-store`, `papertiger-git`, `papertiger-github`, `papertiger-ops`, `papertiger-mcp`, `papertiger-cli`) shipping as one self-contained native binary with `#![forbid(unsafe_code)]`, three direct external dependencies (`rusqlite`, `serde`, `serde_json`), lossless in-place schema migration from 1.0 (`v14 -> v15`), sub-millisecond reads and hybrid FTS5 search, revision-aware evidence verification, native stdio MCP, native Rust session hooks, and zero-lock-in GitHub multiplayer.

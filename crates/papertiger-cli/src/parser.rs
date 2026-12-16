@@ -1496,7 +1496,7 @@ fn parse_sync(cur: &mut Cursor<'_>) -> PtResult<CliAction> {
     while let Some(tok) = cur.next() {
         let (f, val) = split_flag(tok);
         match f {
-            "--repo" => repo = Some(take_val(f, val, cur)?.to_owned()),
+            "--repo" if repo.is_none() => repo = Some(take_val(f, val, cur)?.to_owned()),
             other => {
                 return Err(PtError::invalid(format!(
                     "unexpected argument '{other}' for sync"

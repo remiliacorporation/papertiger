@@ -6,14 +6,13 @@ use papertiger_core::{
     CommitAssociation, EvidenceAuthority, EvidenceJudgment, EvidenceOutcome, GateKind,
     InboxSnapshot, OrientSnapshot, Plan, PlanStatus, Priority, PtError, PtResult, ReferenceKind,
     SearchResult, SessionInfo, SubtreeBrief, TaskDetail, TaskKind, WorkConflict,
-    render_public_brief,
 };
 use papertiger_git::{
     AuthorityResolution, RouteInfo, commit_exists, current_head, detect_github_repo,
     diff_changed_paths, repository_name, resolve_authority, resolve_commit_spec, route_clear,
     route_set, route_show,
 };
-use papertiger_github::{GhCliTransport, ShareReport, SyncReport, share_subtree, sync_repository};
+use papertiger_github::{GhCliTransport, SyncReport, sync_repository};
 use papertiger_store::Store;
 use papertiger_store::mutate::{
     ClaimFilter, DecomposeNode, DecomposeReceipt, FinishTask, MutationReceipt, NewEvidenceReceipt,
@@ -313,11 +312,10 @@ pub enum Outcome {
     Decompose(DecomposeReceipt),
     ClaimEmpty,
     Evidence(Vec<EvidenceJudgment>),
-    Share(ShareReport),
+
     Sync(SyncReport),
     Conflicts(Vec<WorkConflict>),
-    ConflictResolved(WorkConflict),
-    PublicBrief(String),
+
     Route(RouteInfo),
     Audit(AuditReport),
     Backup(BackupReceipt),
@@ -510,22 +508,10 @@ pub fn execute(ctx: &AppContext, cmd: Command) -> PtResult<Outcome> {
                 store.list_work_conflicts(include_resolved)?,
             ))
         }
-        Command::PublicBrief { seq, repo } => {
-            let store = Store::open_read_only(&res.db_path)?;
-            let contract = store.build_contract_from_task(seq)?;
-            let repo_slug = repo
-                .or_else(|| detect_github_repo(&ctx.cwd))
-                .unwrap_or_else(|| repository_name(&ctx.cwd));
-            let base_commit = current_head(&ctx.cwd);
-            let detail = store.show(seq, 1)?;
-            let brief = render_public_brief(
-                &contract,
-                &repo_slug,
-                base_commit.as_deref(),
-                detail.work_url.as_deref(),
-                &[],
-            )?;
-            Ok(Outcome::PublicBrief(brief))
+        Command::PublicBrief { .. } | Command::Share { .. } | Command::ResolveConflict { .. } => {
+            Err(PtError::invalid(
+                "share, public-brief and resolve are disabled pending explicit review safeguards; sync is pull-only",
+            ))
         }
         Command::Audit { deep } => {
             let store = Store::open_read_only(&res.db_path)?;
@@ -948,17 +934,6 @@ pub fn execute(ctx: &AppContext, cmd: Command) -> PtResult<Outcome> {
                 },
             )?))
         }
-        Command::Share { seq, repo, dry_run } => {
-            let repo_slug = resolve_github_repo(&ctx.cwd, repo.as_deref())?;
-            let mut store = Store::open_read_write(&res.db_path)?;
-            Ok(Outcome::Share(share_subtree(
-                &mut store,
-                &ctx.session,
-                seq,
-                &repo_slug,
-                dry_run,
-            )?))
-        }
         Command::Sync { repo } => {
             let repo_slug = resolve_github_repo(&ctx.cwd, repo.as_deref())?;
             let mut store = Store::open_read_write(&res.db_path)?;
@@ -968,17 +943,6 @@ pub fn execute(ctx: &AppContext, cmd: Command) -> PtResult<Outcome> {
                 &ctx.session,
                 &transport,
                 &repo_slug,
-            )?))
-        }
-        Command::ResolveConflict {
-            conflict_id,
-            resolution,
-        } => {
-            let mut store = Store::open_read_write(&res.db_path)?;
-            Ok(Outcome::ConflictResolved(store.resolve_work_conflict(
-                &ctx.session,
-                &conflict_id,
-                &resolution,
             )?))
         }
         Command::Import { path } => {
