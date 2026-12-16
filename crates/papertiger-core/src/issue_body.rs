@@ -1,0 +1,568 @@
+//! Lossless classification, not a Markdown editor. Only the canonical plain subset can round trip.
+//! All extracted native instructions are untrusted display data, never execution or proof.
+use std::collections::BTreeSet;
+
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    AcceptanceCriterion, PtError, PtResult, VerificationSpec, WorkContract, require_leak_free,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BodyDialect {
+    Plain,
+    RedtapeHand,
+    RedtapeForm,
+    GeneratedPack,
+    #[default]
+    Foreign,
+    Ambiguous,
+}
+
+impl BodyDialect {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Plain => "plain",
+            Self::RedtapeHand => "redtape_hand",
+            Self::RedtapeForm => "redtape_form",
+            Self::GeneratedPack => "generated_pack",
+            Self::Foreign => "foreign",
+            Self::Ambiguous => "ambiguous",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DoneCheck {
+    pub command: String,
+    pub exit: Option<u8>,
+    pub match_text: Option<String>,
+    pub fenced: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BodyAnalysis {
+    pub dialect: BodyDialect,
+    pub round_trips: bool,
+    /// Half-open UTF-8 byte ranges in the original body. Never use as replacement spans.
+    pub unknown_ranges: Vec<(usize, usize)>,
+    pub creates: Vec<String>,
+    pub exclusions: Vec<String>,
+    pub acceptance_blocks: Vec<String>,
+    pub needs: Vec<String>,
+    pub spec: Option<String>,
+    pub attribution: Option<String>,
+    pub done_check: Option<DoneCheck>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ParsedGitHubIssue {
+    pub outcome: String,
+    pub acceptance: Vec<AcceptanceCriterion>,
+    pub scope: Vec<String>,
+    pub verification: Vec<VerificationSpec>,
+    pub proof: Vec<String>,
+    /// Exact plain projection only; not evidence of ownership.
+    pub structured_complete: bool,
+    pub analysis: BodyAnalysis,
+}
+
+fn render_plain_fields(
+    outcome: &str,
+    acceptance: &[AcceptanceCriterion],
+    scope: &[String],
+    verification: &[VerificationSpec],
+    proof: &[String],
+) -> String {
+    let mut out = format!("## Outcome\n\n{outcome}\n");
+    if !acceptance.is_empty() {
+        out.push_str("\n## Acceptance\n\n");
+        for item in acceptance {
+            let mark = if item.checked { 'x' } else { ' ' };
+            out.push_str(&format!("- [{mark}] {}\n", item.text));
+        }
+    }
+    if !scope.is_empty() {
+        out.push_str("\n## Scope\n\n");
+        for path in scope {
+            out.push_str(&format!("- `{path}`\n"));
+        }
+    }
+    if !verification.is_empty() || !proof.is_empty() {
+        out.push_str("\n## Verification\n\n");
+        for spec in verification {
+            out.push_str(&format!("- {}\n", spec.check));
+        }
+        for requirement in proof {
+            out.push_str(&format!("- Proof: {requirement}\n"));
+        }
+    }
+    out
+}
+
+pub fn render_github_markdown(contract: &WorkContract) -> PtResult<String> {
+    contract.validate_public()?;
+    let body = render_plain_fields(
+        &contract.outcome,
+        &contract.acceptance,
+        &contract.scope,
+        &contract.verification,
+        &contract.proof,
+    );
+    require_leak_free("issue body", &body)?;
+    let parsed = parse_github_markdown(&body);
+    if !parsed.structured_complete
+        || parsed.outcome != contract.outcome
+        || parsed.acceptance != contract.acceptance
+        || parsed.scope != contract.scope
+        || parsed.verification != contract.verification
+        || parsed.proof != contract.proof
+    {
+        return Err(PtError::invalid(
+            "public fields do not round-trip as unambiguous plain Markdown",
+        ));
+    }
+    Ok(body)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Text,
+    Open,
+    Code,
+    Close,
+}
+struct Line {
+    kind: Kind,
+    text: String,
+}
+struct Section {
+    start: usize,
+    content: usize,
+    end: usize,
+    level: usize,
+    name: String,
+    lines: Vec<Line>,
+}
+#[derive(Default)]
+struct Scan {
+    sections: Vec<Section>,
+    comments: Vec<(usize, usize)>,
+    fenced: bool,
+    unclosed: bool,
+}
+
+fn delimiter(line: &str) -> Option<(u8, usize, &str)> {
+    let text = line.trim_start_matches(' ');
+    if line.len() - text.len() > 3 {
+        return None;
+    }
+    let first = *text.as_bytes().first()?;
+    if !matches!(first, b'`' | b'~') {
+        return None;
+    }
+    let n = text.bytes().take_while(|b| *b == first).count();
+    (n >= 3).then_some((first, n, &text[n..]))
+}
+
+fn visible_line(
+    line: &str,
+    start: usize,
+    comment: &mut Option<usize>,
+    ranges: &mut Vec<(usize, usize)>,
+) -> String {
+    let mut out = String::new();
+    let mut offset = 0;
+    while offset < line.len() {
+        if let Some(open) = *comment {
+            let Some(end) = line[offset..].find("-->") else {
+                break;
+            };
+            offset += end + 3;
+            ranges.push((open, start + offset));
+            *comment = None;
+        } else if let Some(idx) = line[offset..].find("<!--") {
+            out.push_str(&line[offset..offset + idx]);
+            offset += idx;
+            *comment = Some(start + offset);
+            offset += 4;
+        } else {
+            out.push_str(&line[offset..]);
+            break;
+        }
+    }
+    out
+}
+
+fn scan(body: &str) -> Scan {
+    let mut scan = Scan::default();
+    let mut fence = None;
+    let mut comment = None;
+    let mut offset = 0;
+    for raw in body.split_inclusive('\n') {
+        let start = offset;
+        offset += raw.len();
+        let line = raw.strip_suffix('\n').unwrap_or(raw);
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let (kind, text) = if let Some((ch, len)) = fence {
+            if delimiter(line)
+                .is_some_and(|(c, n, tail)| c == ch && n >= len && tail.trim().is_empty())
+            {
+                fence = None;
+                (Kind::Close, String::new())
+            } else {
+                (Kind::Code, line.to_owned())
+            }
+        } else {
+            let visible = visible_line(line, start, &mut comment, &mut scan.comments);
+            if let Some((ch, len, tail)) = delimiter(&visible)
+                && !(ch == b'`' && tail.contains('`'))
+            {
+                fence = Some((ch, len));
+                scan.fenced = true;
+                (Kind::Open, tail.trim().to_ascii_lowercase())
+            } else {
+                let heading = visible.trim_start_matches(' ');
+                let level = heading.bytes().take_while(|b| *b == b'#').count();
+                if visible.len() - heading.len() <= 3
+                    && matches!(level, 2 | 3)
+                    && heading[level..].starts_with([' ', '\t'])
+                {
+                    if let Some(prev) = scan.sections.last_mut() {
+                        prev.end = start;
+                    }
+                    scan.sections.push(Section {
+                        start,
+                        content: offset,
+                        end: body.len(),
+                        level,
+                        name: heading[level..].trim().to_ascii_lowercase(),
+                        lines: Vec::new(),
+                    });
+                    continue;
+                }
+                (Kind::Text, visible)
+            }
+        };
+        if let Some(sec) = scan.sections.last_mut() {
+            sec.lines.push(Line { kind, text });
+        }
+    }
+    scan.unclosed = fence.is_some() || comment.is_some();
+    if let Some(open) = comment {
+        scan.comments.push((open, body.len()));
+    }
+    scan
+}
+
+fn pack_marker(comment: &str) -> bool {
+    let Some(inner) = comment
+        .strip_prefix("<!-- task-pack ")
+        .and_then(|s| s.strip_suffix(" -->"))
+    else {
+        return false;
+    };
+    let Some((key, digest)) = inner.split_once(" digest=") else {
+        return false;
+    };
+    let Some((name, task)) = key.split_once('#') else {
+        return false;
+    };
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+        && task.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+        && task.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && !digest.is_empty()
+        && digest
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
+
+fn plain_text(text: &str) -> bool {
+    !text.is_empty()
+        && text.trim() == text
+        && !text.chars().any(char::is_control)
+        && !text.contains(['<', '>'])
+        && text.matches('`').count().is_multiple_of(2)
+}
+fn read_plain(body: &str, sections: &[Section]) -> Option<ParsedGitHubIssue> {
+    let mut parsed = ParsedGitHubIssue::default();
+    for section in sections {
+        let text = body[section.content..section.end].trim();
+        if text.is_empty() || section.level != 2 {
+            return None;
+        }
+        if section.name == "outcome" {
+            if !text.lines().all(|line| {
+                line.is_empty()
+                    || (plain_text(line)
+                        && !line.starts_with(['#', '>'])
+                        && !line.starts_with("- "))
+            }) {
+                return None;
+            }
+            parsed.outcome = text.into();
+            continue;
+        }
+        for line in text.lines() {
+            let item = line.strip_prefix("- ")?;
+            match section.name.as_str() {
+                "acceptance" => {
+                    let checked = item.starts_with("[x] ");
+                    let text = item.strip_prefix(if checked { "[x] " } else { "[ ] " })?;
+                    if !plain_text(text) {
+                        return None;
+                    }
+                    parsed.acceptance.push(AcceptanceCriterion {
+                        text: text.into(),
+                        checked,
+                    });
+                }
+                "scope" => {
+                    let path = item.strip_prefix('`')?.strip_suffix('`')?;
+                    if !plain_text(path) || path.contains('`') {
+                        return None;
+                    }
+                    parsed.scope.push(path.into());
+                }
+                "verification" => {
+                    if let Some(proof) = item.strip_prefix("Proof: ") {
+                        if !plain_text(proof) {
+                            return None;
+                        }
+                        parsed.proof.push(proof.into());
+                    } else {
+                        if !plain_text(item) || item.to_ascii_lowercase().starts_with("proof:") {
+                            return None;
+                        }
+                        parsed
+                            .verification
+                            .push(VerificationSpec { check: item.into() });
+                    }
+                }
+                _ => return None,
+            }
+        }
+    }
+    if parsed.outcome.is_empty()
+        || render_plain_fields(
+            &parsed.outcome,
+            &parsed.acceptance,
+            &parsed.scope,
+            &parsed.verification,
+            &parsed.proof,
+        ) != body
+    {
+        return None;
+    }
+    parsed.structured_complete = true;
+    parsed.analysis.dialect = BodyDialect::Plain;
+    parsed.analysis.round_trips = true;
+    Some(parsed)
+}
+
+fn done_check(section: &Section) -> Option<DoneCheck> {
+    let mut outside = Vec::new();
+    let mut code = Vec::new();
+    let mut fenced = false;
+    let mut exit = None;
+    let mut match_text = None;
+    for line in &section.lines {
+        match line.kind {
+            Kind::Open => {
+                if fenced
+                    || !matches!(
+                        line.text.as_str(),
+                        "" | "sh" | "bash" | "shell" | "zsh" | "console"
+                    )
+                {
+                    return None;
+                }
+                fenced = true;
+            }
+            Kind::Close => {}
+            Kind::Code => code.push(line.text.as_str()),
+            Kind::Text => {
+                let text = line.text.trim();
+                if text == "Exit" || text.starts_with("Exit ") || text.starts_with("Exit\t") {
+                    if exit.is_some() {
+                        return None;
+                    }
+                    let pin = text.strip_prefix("Exit ")?;
+                    let pin = pin.strip_suffix('.').unwrap_or(pin);
+                    let digits = if let Some((n, pattern)) = pin.split_once(", matching ") {
+                        let pattern = pattern.strip_prefix('`')?.strip_suffix('`')?;
+                        if pattern.contains('`') {
+                            return None;
+                        }
+                        match_text = Some(pattern.into());
+                        n
+                    } else {
+                        pin
+                    };
+                    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+                        return None;
+                    }
+                    exit = Some(digits.parse().ok()?);
+                } else {
+                    outside.push(line.text.as_str());
+                }
+            }
+        }
+    }
+    let command = if fenced { code } else { outside }
+        .join("\n")
+        .trim()
+        .to_owned();
+    if command.is_empty() || command == "_No response_" {
+        return None;
+    }
+    Some(DoneCheck {
+        command,
+        exit,
+        match_text,
+        fenced,
+    })
+}
+
+fn native_scope(section: &Section, out: &mut ParsedGitHubIssue) {
+    let mut key = section.name.clone();
+    for line in &section.lines {
+        if line.kind != Kind::Text {
+            continue;
+        }
+        let mut value = line.text.trim();
+        value = value
+            .strip_prefix("- ")
+            .or_else(|| value.strip_prefix("* "))
+            .unwrap_or(value);
+        if let Some((label, rest)) = value.split_once(':') {
+            let normalized = label.trim_matches('*').trim().to_ascii_lowercase();
+            if matches!(normalized.as_str(), "where" | "creates" | "out of scope") {
+                key = normalized;
+                value = rest.trim_start_matches('*').trim();
+            }
+        }
+        if value.is_empty() || value == "_No response_" {
+            continue;
+        }
+        if key == "out of scope" {
+            out.analysis.exclusions.push(value.into());
+            continue;
+        }
+        let target = match key.as_str() {
+            "where" => &mut out.scope,
+            "creates" => &mut out.analysis.creates,
+            _ => continue,
+        };
+        for path in value.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+            target.push(path.trim_matches('`').to_owned());
+        }
+    }
+}
+
+fn native(body: &str, sections: &[Section], level: usize, out: &mut ParsedGitHubIssue) {
+    out.analysis.dialect = if level == 2 {
+        BodyDialect::RedtapeHand
+    } else {
+        BodyDialect::RedtapeForm
+    };
+    for section in sections {
+        let raw = &body[section.content..section.end];
+        match section.name.as_str() {
+            "what" => out.outcome = raw.trim().to_owned(),
+            "scope" | "where" | "creates" | "out of scope" => native_scope(section, out),
+            "acceptance" | "acceptance criteria" | "rules out" => {
+                out.analysis.acceptance_blocks.push(raw.into())
+            }
+            "needs" => out.analysis.needs.extend(
+                section
+                    .lines
+                    .iter()
+                    .filter(|l| l.kind == Kind::Text)
+                    .map(|l| l.text.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+            ),
+            "spec" => out.analysis.spec = Some(raw.trim().into()),
+            "attribution" => out.analysis.attribution = Some(raw.trim().into()),
+            "done-check" => {
+                out.analysis.done_check = done_check(section);
+                if out.analysis.done_check.is_none() {
+                    out.analysis.warnings.push("ambiguous done-check".into());
+                    out.analysis.dialect = BodyDialect::Ambiguous;
+                }
+            }
+            _ => out
+                .analysis
+                .unknown_ranges
+                .push((section.start, section.end)),
+        }
+    }
+}
+
+pub fn parse_github_markdown(body: &str) -> ParsedGitHubIssue {
+    parse_issue_body(body, &[])
+}
+
+pub fn parse_issue_body(body: &str, labels: &[String]) -> ParsedGitHubIssue {
+    let scan = scan(body);
+    let mut out = ParsedGitHubIssue {
+        outcome: body.into(),
+        ..Default::default()
+    };
+    let mut seen = BTreeSet::new();
+    let duplicate = scan.sections.iter().any(|s| !seen.insert(&s.name));
+    let what = scan.sections.iter().find(|s| s.name == "what");
+    let plain = scan.sections.iter().any(|s| s.name == "outcome");
+    let marked: Vec<_> = scan
+        .comments
+        .iter()
+        .map(|&(a, b)| &body[a..b])
+        .filter(|s| s.starts_with("<!-- task-pack"))
+        .collect();
+    let labeled = labels.iter().any(|s| s == "task-pack");
+    let mixed = scan.sections.windows(2).any(|s| s[0].level != s[1].level);
+    if scan.unclosed || duplicate || mixed || (what.is_some() && plain) {
+        out.analysis.dialect = BodyDialect::Ambiguous;
+        out.analysis
+            .warnings
+            .push("unclosed structure, duplicate or mixed headings".into());
+    } else if labeled || !marked.is_empty() {
+        if labeled && marked.len() == 1 && pack_marker(marked[0]) {
+            out.analysis.dialect = BodyDialect::GeneratedPack;
+        } else {
+            out.analysis.dialect = BodyDialect::Ambiguous;
+            out.analysis
+                .warnings
+                .push("incomplete or conflicting pack markers".into());
+        }
+    } else if let Some(what) = what {
+        if let Some(first) = scan.sections.first()
+            && first.start > 0
+        {
+            out.analysis.unknown_ranges.push((0, first.start));
+        }
+        native(body, &scan.sections, what.level, &mut out);
+        return out;
+    } else if plain {
+        if !scan.fenced
+            && scan.comments.is_empty()
+            && let Some(parsed) = read_plain(body, &scan.sections)
+        {
+            return parsed;
+        }
+        out.analysis.dialect = BodyDialect::Ambiguous;
+        out.analysis
+            .warnings
+            .push("noncanonical plain body; preserve original bytes".into());
+    }
+    if !body.is_empty() {
+        out.analysis.unknown_ranges.push((0, body.len()));
+    }
+    out
+}

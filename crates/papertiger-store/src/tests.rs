@@ -1203,3 +1203,55 @@ fn new_authoritative_tables_require_admission() {
     drop(raw);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn missing_base_skipped_write_and_edit_between_reads_never_advance_base() {
+    let mut store = Store::open_in_memory().unwrap();
+    let uid = work_fixture(&mut store);
+    let id = bind(&mut store, &uid, "org/one", 1, 99, "node").unwrap();
+    let binding = store.binding_by_id(id).unwrap().unwrap();
+    let mut obs = observation(id);
+    obs.raw_body = Some("## Outcome\n\nDocument startup\n".into());
+    obs.body_digest = papertiger_core::sha256_hex(obs.raw_body.as_ref().unwrap().as_bytes());
+    obs.dialect = "plain".into();
+    obs.structured_complete = true;
+    obs.blocking_count = 0;
+    store.record_observation(&binding, &obs, &[]).unwrap();
+    assert!(store.manual_proposal(id, "raw").is_err());
+    assert_eq!(
+        store.binding_by_id(id).unwrap().unwrap().base_revision,
+        None
+    );
+    // Fixture only: the existing owned baseline differs from the reviewed local title.
+    let revision = store.get_work_item(&uid).unwrap().unwrap().revision_digest;
+    store.conn().execute("UPDATE work_bindings SET base_revision=?1,base_title=?2,base_body=?3,base_body_digest=?4,base_remote_digest=?5,body_mode='owned_plain' WHERE binding_id=?6",rusqlite::params![revision,obs.raw_title,obs.raw_body,obs.body_digest,obs.remote_digest,id]).unwrap();
+    store
+        .conn()
+        .execute(
+            "UPDATE work_items SET publication_state='curated' WHERE work_uid=?1",
+            [&uid],
+        )
+        .unwrap();
+    let proposal = store.manual_proposal(id, "raw").unwrap().unwrap();
+    assert_eq!(proposal.before.title, obs.raw_title);
+    assert_eq!(proposal.proposed_title, "Milestone");
+    let refreshed = store.binding_by_id(id).unwrap().unwrap();
+    obs.raw_title = "Edited by colleague".into();
+    obs.remote_digest = "other".into();
+    store
+        .record_observation(&refreshed, &obs, &["raw_drift"])
+        .unwrap();
+    assert!(store.manual_proposal(id, "raw").is_err());
+    assert!(store.manual_proposal(id, "other").is_err());
+    assert_eq!(
+        store
+            .conn()
+            .query_row(
+                "SELECT base_remote_digest FROM work_bindings WHERE binding_id=?1",
+                [id],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+        "raw"
+    );
+}

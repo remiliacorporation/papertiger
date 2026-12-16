@@ -1,8 +1,8 @@
 //! Pull-only GitHub observations. No publication or changes to local task prose.
 use crate::transport::{GITHUB_BACKEND, GitHubTransport};
 use papertiger_core::{
-    IdentityState, PtError, PtResult, SessionInfo, WorkObservation, now_rfc3339,
-    parse_github_markdown, sha256_hex,
+    IdentityState, PtError, PtResult, SessionInfo, WorkObservation, now_rfc3339, parse_issue_body,
+    sha256_hex,
 };
 use papertiger_store::Store;
 use serde::Serialize;
@@ -65,11 +65,33 @@ pub fn sync_repository(
         adj.insert(number, snapshot.blocked_by_numbers.clone());
         snapshots.push((binding, snapshot));
     }
-    for (binding, snap) in snapshots {
-        let parsed = parse_github_markdown(&snap.body);
+    for (binding, mut snap) in snapshots {
+        // Hash exact decoded text (including JSON null) separately from semantic fields.
+        let body_digest = match &snap.body {
+            Some(raw) => sha256_hex(raw.as_bytes()),
+            // The null sentinel cannot be a decoded UTF-8 body.
+            None => sha256_hex(&[0xff]),
+        };
+        snap.blocked_by_numbers.sort_unstable();
+        snap.blocked_by_numbers.dedup();
+        snap.sub_issue_numbers.sort_unstable();
+        snap.sub_issue_numbers.dedup();
+        snap.labels.sort();
+        snap.assignees.sort();
+        let coverage = serde_json::json!({"complete":false});
+        let relations = serde_json::json!({"children":snap.sub_issue_numbers,"blockers":snap.blocked_by_numbers});
+        let remote_digest = sha256_hex(&serde_json::to_vec(&serde_json::json!({
+            "repository":binding.repository,"repository_id":binding.repository_id,"issue_id":binding.remote_issue_id,
+            "node_id":snap.node_id,"number":snap.number,"url":snap.url,"title":snap.title,"body":snap.body,
+            "state":snap.state,"labels":snap.labels,"assignees":snap.assignees,"relations":relations,"coverage":coverage,
+        }))?);
+        let parsed = parse_issue_body(snap.body.as_deref().unwrap_or(""), &snap.labels);
         let mut holds = Vec::new();
         if binding.base_revision.is_none() {
             holds.push("unconfirmed_base");
+        }
+        if !parsed.structured_complete {
+            holds.push("raw_drift");
         }
         if snap
             .blocked_by_numbers
@@ -81,21 +103,21 @@ pub fn sync_repository(
         let obs = WorkObservation {
             binding_id: binding.binding_id,
             source: GITHUB_BACKEND.to_owned(),
-            remote_digest: sha256_hex(&serde_json::to_vec(&snap)?),
+            remote_digest,
             state_reason: None,
             raw_title: snap.title,
-            raw_body: Some(snap.body.clone()),
-            updated_remote_at: None,
-            dialect: "unknown".into(),
-            coverage: serde_json::json!({"complete":false}),
-            relations: serde_json::json!({"children":snap.sub_issue_numbers,"blockers":snap.blocked_by_numbers}),
+            raw_body: snap.body,
+            updated_remote_at: Some(snap.updated_at),
+            dialect: parsed.analysis.dialect.as_str().into(),
+            coverage,
+            relations,
             blocking_count: 1,
             remote_state: snap.state,
             assignees: snap.assignees,
             labels: snap.labels,
             linked_prs: snap.linked_prs,
             observed_at: now.clone(),
-            body_digest: sha256_hex(snap.body.as_bytes()),
+            body_digest,
             structured_complete: parsed.structured_complete,
         };
         store.record_observation(&binding, &obs, &holds)?;

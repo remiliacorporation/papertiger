@@ -184,7 +184,8 @@ fn hostile_zero_lock_in_multiplayer_acceptance_suite() {
                 node_id,
                 url,
                 state: "OPEN".into(),
-                body: render_github_markdown(&contract).unwrap(),
+                body: Some(render_github_markdown(&contract).unwrap()),
+                updated_at: "2026-01-01T00:00:00Z".into(),
                 title: contract.title,
                 assignees: vec![],
                 labels: vec![],
@@ -207,10 +208,10 @@ fn hostile_zero_lock_in_multiplayer_acceptance_suite() {
     {
         let st = gh.state.lock().unwrap();
         for issue in st.issues.values() {
-            assert!(!issue.body.contains("papertiger"));
-            assert!(!issue.body.contains("PRIVATE THOUGHT"));
-            assert!(!issue.body.contains("F-2"));
-            assert!(!issue.body.contains("C:\\Users"));
+            assert!(!issue.body.as_ref().unwrap().contains("papertiger"));
+            assert!(!issue.body.as_ref().unwrap().contains("PRIVATE THOUGHT"));
+            assert!(!issue.body.as_ref().unwrap().contains("F-2"));
+            assert!(!issue.body.as_ref().unwrap().contains("C:\\Users"));
         }
     }
 
@@ -236,15 +237,17 @@ fn hostile_zero_lock_in_multiplayer_acceptance_suite() {
             author: Some("ci-worker-bot".into()),
         });
         i2.body
+            .as_mut()
+            .unwrap()
             .push_str("\n## Acceptance\n\n- [ ] Handle EOF cleanly\n");
 
         // Maya concurrent outcome edit on issue #3
         let i3 = st.issues.get_mut(&3).unwrap();
-        i3.body = "## Outcome\n\nMaya rewrote outcome 2 for streaming backpressure\n".into();
+        i3.body = Some("## Outcome\n\nMaya rewrote outcome 2 for streaming backpressure\n".into());
 
         // Maya unstructured free-form prose on issue #4
         let i4 = st.issues.get_mut(&4).unwrap();
-        i4.body = "Hey team, let's just handle retries with exponential backoff here.".into();
+        i4.body = Some("Hey team, let's just handle retries with exponential backoff here.".into());
 
         // Maya creates brand-new sub-issue #99 under root #1
         st.issues.insert(
@@ -255,7 +258,8 @@ fn hostile_zero_lock_in_multiplayer_acceptance_suite() {
                 url: format!("https://github.com/{repo}/issues/99"),
                 state: "OPEN".into(),
                 title: "Add fuzz corpus for malformed frames".into(),
-                body: "## Outcome\n\nSeed cargo-fuzz with truncated chunks\n".into(),
+                body: Some("## Outcome\n\nSeed cargo-fuzz with truncated chunks\n".into()),
+                updated_at: "2026-01-01T00:00:00Z".into(),
                 assignees: vec!["maya".into()],
                 labels: vec![],
                 linked_prs: vec![],
@@ -349,7 +353,13 @@ fn hostile_zero_lock_in_multiplayer_acceptance_suite() {
 
     // Verify Maya's unstructured prose on issue #4 was NOT overwritten!
     let i4_after = gh.state.lock().unwrap().issues.get(&4).unwrap().clone();
-    assert!(i4_after.body.contains("exponential backoff"));
+    assert!(
+        i4_after
+            .body
+            .as_ref()
+            .unwrap()
+            .contains("exponential backoff")
+    );
 }
 
 #[test]
@@ -388,4 +398,118 @@ fn leak_guard_refuses_private_handle_or_path_before_share() {
     let err = store.build_contract_from_task(seq).unwrap_err();
     assert!(store.get_work_item_for_task(seq).unwrap().is_none());
     assert_eq!(err.code, ErrorCode::LeakRefused);
+}
+
+#[test]
+fn foreign_prose_unknown_section_and_crlf_remain_byte_exact() {
+    let repo = "org/foreign";
+    let mut store = Store::open_in_memory().unwrap();
+    let actor = sess("test");
+    store
+        .plan_add(
+            &actor,
+            &NewPlan {
+                slug: "work".into(),
+                title: "Work".into(),
+                intent: String::new(),
+            },
+        )
+        .unwrap();
+    store
+        .task_add(
+            &actor,
+            &NewTask {
+                title: "Local title".into(),
+                intent: "Local outcome".into(),
+                kind: TaskKind::Change,
+                priority: Priority::Next,
+                plan: Some("work".into()),
+                parent_seq: None,
+                tags: vec![],
+                needs_seqs: vec![],
+                request_id: None,
+            },
+        )
+        .unwrap();
+    let contract = store.build_contract_from_task(1).unwrap();
+    store.bind_task_to_work_item(&actor, 1, &contract).unwrap();
+    let url = format!("https://github.com/{repo}/issues/1");
+    let id = store
+        .insert_confirmed_binding(
+            &contract.uid,
+            &papertiger_store::work_store::ConfirmedIssue {
+                repository: repo,
+                repository_id: 1,
+                issue_id: 9,
+                number: 1,
+                node_id: "node",
+                url: &url,
+            },
+        )
+        .unwrap();
+    let gh = MockGitHub::default();
+    let mut revisions = std::collections::BTreeSet::new();
+    for body in [
+        Some("  Café ☕   \r\n"),
+        Some("## Outcome\n\nCafé\n\n## Unknown\n\n<!-- preserve -->\n"),
+        Some("## Outcome\r\n\r\nCafé\r\n"),
+        Some("## Outcome\n\nCafé\n"),
+        Some(""),
+        Some("null"),
+        None,
+    ] {
+        let snap = RemoteIssueSnapshot {
+            number: 1,
+            node_id: "node".into(),
+            url: url.clone(),
+            state: "OPEN".into(),
+            title: "Foreign title  ".into(),
+            body: body.map(str::to_owned),
+            updated_at: "2026-01-02T00:00:00Z".into(),
+            assignees: vec![],
+            labels: vec![],
+            linked_prs: vec![],
+            sub_issue_numbers: vec![],
+            blocked_by_numbers: vec![],
+        };
+        gh.state.lock().unwrap().issues.insert(1, snap.clone());
+        sync_repository(&mut store, &actor, &gh, repo).unwrap();
+        let raw = store.observed_revision(id).unwrap().unwrap();
+        assert_eq!(raw.body.as_deref(), body);
+        assert_eq!(raw.title, snap.title);
+        assert!(revisions.insert(raw.remote_digest.clone()));
+        if let Some(text) = body {
+            assert_eq!(
+                raw.body_digest,
+                papertiger_core::sha256_hex(text.as_bytes())
+            );
+        }
+        sync_repository(&mut store, &actor, &gh, repo).unwrap();
+        assert_eq!(store.observed_revision(id).unwrap().unwrap(), raw);
+        assert!(store.manual_proposal(id, &raw.remote_digest).is_err());
+        assert_eq!(
+            store.binding_by_id(id).unwrap().unwrap().base_revision,
+            None
+        );
+        assert_eq!(
+            store
+                .get_work_item(&contract.uid)
+                .unwrap()
+                .unwrap()
+                .contract,
+            contract
+        );
+        assert_eq!(gh.fetch_issue(repo, 1).unwrap(), snap);
+    }
+    gh.state.lock().unwrap().issues.clear();
+    assert!(sync_repository(&mut store, &actor, &gh, repo).is_err());
+    let stale = store.observed_revision(id).unwrap().unwrap();
+    assert!(stale.stale);
+    assert!(stale.body.is_none());
+    assert!(crate::transport::decode_body(&serde_json::json!({})).is_err());
+    assert!(crate::transport::decode_body(&serde_json::json!({"body":false})).is_err());
+    assert_eq!(
+        crate::transport::decode_body(&serde_json::json!({"body":null})).unwrap(),
+        None
+    );
 }

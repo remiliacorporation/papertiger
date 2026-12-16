@@ -2,6 +2,7 @@
 
 pub mod digest;
 pub mod error;
+mod issue_body;
 pub mod model;
 pub mod privacy;
 pub mod time;
@@ -13,6 +14,7 @@ mod tests;
 
 pub use digest::{Sha256, chain_commitment, hash_file_sha256, sha256_hex, validate_sha256};
 pub use error::{ErrorCode, PtError, PtResult};
+pub use issue_body::{BodyAnalysis, BodyDialect, DoneCheck, parse_issue_body};
 pub use model::*;
 pub use privacy::{Leak, LeakClass, find_leak, require_leak_free};
 pub use time::{

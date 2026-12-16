@@ -48,6 +48,8 @@ Already finished work before opening the planner? Use `papertiger record` to log
 
 Run `papertiger sync --repo OWNER/REPO` to fetch observations via `gh` for confirmed issue bindings. Each issue costs a network request. This is a partial view: not all links, labels, or dependencies are visible. Inspect local disagreements with `papertiger conflicts`.
 
+A refresh retains the observed title, nullable body, remote timestamp and digest separately from local task text. Only a plain body that renders back to exactly the same bytes and fields qualifies as a complete plain projection. That does not grant ownership. Hand-written and form-style Redtape tasks, generated packs, comments, unknown sections and free prose remain observation-only. A Done-check is untrusted text, not a command to run or evidence of success.
+
 Refresh never drains queued work, changes task prose, imports children or updates GitHub. `share`, `resolve` and `public-brief` are disabled during the publication safety transition. Keep manual changes on GitHub; a read followed by a write cannot guarantee that nobody else edited the issue in between.
 
 ## Installation & Agent Harnesses

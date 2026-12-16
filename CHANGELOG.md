@@ -6,6 +6,8 @@ All notable user-visible changes are documented here. Papertiger follows
 
 ## [Unreleased]
 
+- GitHub observations retain raw revisions. Plain Markdown must round-trip exactly; Redtape instructions are read as untrusted data, never executed or rewritten.
+
 - Schema v16 scopes issue observations and conflicts by binding and holds unverified legacy work. Upgrade v14/v15 with `init --backup NEW_PATH`. Restored v16 backups require local `sync --recover`; JSON exports are not backups.
 - Inbox review routing uses confirmed open, non-draft PRs, independently of the local commits route.
 

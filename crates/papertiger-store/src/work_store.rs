@@ -775,3 +775,79 @@ pub(crate) fn refresh_held_tasks(conn: &Connection) -> PtResult<()> {
     }
     crate::mutate::refresh_tasks_and_plans(conn, &affected, &[], &[])
 }
+
+/// Operator-only revision; intentionally absent from task/search/brief projections.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObservedRevision {
+    pub title: String,
+    pub body: Option<String>,
+    pub updated_at: Option<String>,
+    pub body_digest: String,
+    pub remote_digest: String,
+    pub dialect: String,
+    pub stale: bool,
+}
+
+/// Display-only before/after text. It carries no authority to send, adopt or acknowledge a base.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ManualProposal {
+    pub before: ObservedRevision,
+    pub proposed_title: String,
+    pub proposed_body: String,
+}
+
+impl Store {
+    pub fn observed_revision(&self, binding_id: i64) -> PtResult<Option<ObservedRevision>> {
+        self.conn.prepare_cached(
+            "SELECT raw_title,raw_body,updated_remote_at,body_digest,remote_digest,dialect,last_error IS NOT NULL
+             FROM work_observations WHERE binding_id=?1 AND raw_title IS NOT NULL AND remote_digest IS NOT NULL",
+        ).map_err(map_sql_err)?.query_row([binding_id], |r| Ok(ObservedRevision{
+            title:r.get(0)?,body:r.get(1)?,updated_at:r.get(2)?,body_digest:r.get(3)?,remote_digest:r.get(4)?,dialect:r.get(5)?,stale:r.get(6)?,
+        })).optional().map_err(map_sql_err)
+    }
+
+    /// Only compare an independently curated contract with an exact owned revision.
+    /// A preview is not a compare-and-swap. Never splice old foreign bytes into the proposal.
+    pub fn manual_proposal(
+        &self,
+        binding_id: i64,
+        expected_remote: &str,
+    ) -> PtResult<Option<ManualProposal>> {
+        let tx = self.conn.unchecked_transaction().map_err(map_sql_err)?;
+        let before = self
+            .observed_revision(binding_id)?
+            .ok_or_else(|| PtError::stale("refresh the issue before review"))?;
+        if before.stale || before.remote_digest != expected_remote {
+            return Err(PtError::stale(
+                "remote revision changed; refresh before review",
+            ));
+        }
+        let contract_json: Option<String> = tx
+            .query_row(
+                "SELECT w.contract_json FROM work_bindings b JOIN work_items w USING(work_uid)
+             JOIN work_observations o USING(binding_id)
+             WHERE b.binding_id=?1 AND b.identity_state='confirmed' AND b.body_mode='owned_plain'
+               AND b.base_revision IS NOT NULL AND b.base_remote_digest=o.remote_digest
+               AND b.base_title=o.raw_title AND b.base_body=o.raw_body AND o.structured_complete=1
+               AND o.dialect='plain' AND w.publication_state='curated' AND w.hold_count=0",
+                [binding_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(map_sql_err)?;
+        let contract: WorkContract = serde_json::from_str(&contract_json.ok_or_else(|| {
+            PtError::conflict(
+                "manual comparison requires reviewed plain text and a confirmed baseline",
+            )
+        })?)?;
+        let proposed_body = papertiger_core::render_github_markdown(&contract)?;
+        if before.title == contract.title && before.body.as_ref() == Some(&proposed_body) {
+            return Ok(None);
+        }
+        Ok(Some(ManualProposal {
+            before,
+            proposed_title: contract.title,
+            proposed_body,
+        }))
+    }
+}

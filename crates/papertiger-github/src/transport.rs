@@ -14,7 +14,8 @@ pub struct RemoteIssueSnapshot {
     pub url: String,
     pub state: String,
     pub title: String,
-    pub body: String,
+    pub body: Option<String>,
+    pub updated_at: String,
     #[serde(default)]
     pub assignees: Vec<String>,
     #[serde(default)]
@@ -72,6 +73,7 @@ query($owner: String!, $name: String!, $number: Int!) {
       state
       title
       body
+      updatedAt
       assignees(first: 20) { nodes { login } }
       labels(first: 20) { nodes { name } }
       timelineItems(first: 20, itemTypes: [CROSS_REFERENCED_EVENT, CONNECTED_EVENT]) {
@@ -163,13 +165,29 @@ query($owner: String!, $name: String!, $number: Int!) {
             node_id: issue["id"].as_str().unwrap_or_default().to_owned(),
             url: issue["url"].as_str().unwrap_or_default().to_owned(),
             state: issue["state"].as_str().unwrap_or("UNKNOWN").to_owned(),
-            title: issue["title"].as_str().unwrap_or_default().to_owned(),
-            body: issue["body"].as_str().unwrap_or_default().to_owned(),
+            title: issue["title"]
+                .as_str()
+                .ok_or_else(|| PtError::external("missing issue title"))?
+                .to_owned(),
+            body: decode_body(issue)?,
+            updated_at: issue["updatedAt"]
+                .as_str()
+                .ok_or_else(|| PtError::external("missing issue timestamp"))?
+                .to_owned(),
             assignees,
             labels,
             linked_prs,
             blocked_by_numbers: Vec::new(),
             sub_issue_numbers: Vec::new(),
         })
+    }
+}
+
+/// `Value` indexing would silently turn an absent key into a JSON null.
+pub(crate) fn decode_body(issue: &serde_json::Value) -> PtResult<Option<String>> {
+    match issue.get("body") {
+        Some(serde_json::Value::String(raw)) => Ok(Some(raw.clone())),
+        Some(serde_json::Value::Null) => Ok(None),
+        _ => Err(PtError::external("missing or malformed issue body")),
     }
 }
