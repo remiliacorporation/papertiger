@@ -17,3 +17,5 @@ pub mod pulls;
 
 pub mod swoop;
 pub use swoop::{SwoopReport, SwoopRequest, swoop};
+mod brief;
+pub use brief::verified_brief;

@@ -28,7 +28,10 @@ pub use work::{
     AcceptanceCriterion, BodyMode, ConflictKind, FieldConflict, FieldValue, IdentityState,
     ParsedGitHubIssue, ReconcileOutcome, Resolution, ResolveRequest, VerificationSpec, WorkBinding,
     WorkConflict, WorkContract, WorkField, WorkObservation, WorkRevision, parse_github_markdown,
-    reconcile_three_way, render_github_markdown, render_public_brief,
+    reconcile_three_way, render_github_markdown,
 };
 mod publication;
 pub use publication::*;
+
+mod worker;
+pub use worker::*;

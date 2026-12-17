@@ -116,6 +116,26 @@ fn handle_initialize(params: &Value) -> Value {
     })
 }
 
+fn sync_properties() -> Value {
+    let mut props = json!({"action":{"type":"string","enum":["sync","conflicts","intake","swoop","public","share","resolve","public-brief"],"default":"sync"},"state":{"type":"string","enum":["open","closed","all"]},"required":{"type":"array","items":{"type":"string"}}});
+    for (ty, keys) in [
+        (
+            "string",
+            "id ref base conflict_id resolution rev repo issue attach parent plan kind confirm since",
+        ),
+        (
+            "boolean",
+            "refresh revoke dry_run recover create scan adopt_plain",
+        ),
+        ("object", "instructions value fields snapshot"),
+    ] {
+        for key in keys.split_whitespace() {
+            props[key] = json!({"type":ty});
+        }
+    }
+    props
+}
+
 fn handle_tools_list() -> Value {
     json!({
         "tools": [
@@ -237,15 +257,7 @@ fn handle_tools_list() -> Value {
                 "description": "Pull GitHub observations only (default) or list local conflicts. Swoop scans PRs read-only. Intake observes issues; confirm a single preview to admit. Local recover revokes approvals; Public edits stay local. Share previews via GET; confirmation queues only.",
                 "inputSchema": {
                     "type": "object",
-                    "properties": {
-                        "action": { "type": "string", "enum": ["sync", "conflicts","intake","swoop","public","share","resolve"], "default":"sync" },
-                        "id":{"type":"string"},"conflict_id":{"type":"string"},"resolution":{"type":"string"},"value":{"type":"object"},"fields":{"type":"object"},"revoke":{"type":"boolean"},"rev":{"type":"string"},"dry_run":{"type":"boolean"},"repo": { "type": "string" }, "recover":{"type":"boolean"},
-                        "issue":{"type":"string"},"attach":{"type":"string"},"parent":{"type":"string"},
-                        "create":{"type":"boolean"},"plan":{"type":"string"},"kind":{"type":"string"},
-                        "scan":{"type":"boolean"},"state":{"type":"string","enum":["open","closed","all"]},
-                        "confirm":{"type":"string"},"adopt_plain":{"type":"boolean"},
-                        "since":{"type":"string"},"required":{"type":"array","items":{"type":"string"}},"snapshot":{"type":"object"}
-                    },"additionalProperties":false
+                    "properties": sync_properties(),"additionalProperties":false
                 }
             }
         ]
@@ -519,6 +531,11 @@ fn sync_command(args: &Value) -> PtResult<Command> {
         action: Action,
         repo: Option<String>,
         id: Option<String>,
+        #[serde(rename = "ref")]
+        branch: Option<String>,
+        base: Option<String>,
+        instructions: Option<papertiger_core::WorkerInstructions>,
+        refresh: Option<bool>,
         conflict_id: Option<String>,
         resolution: Option<String>,
         value: Option<Value>,
@@ -552,6 +569,8 @@ fn sync_command(args: &Value) -> PtResult<Command> {
         Public,
         Share,
         Resolve,
+        #[serde(rename = "public-brief")]
+        PublicBrief,
     }
     let bad = || PtError::invalid("invalid or unexpected pt_sync arguments");
     let map = args.as_object().ok_or_else(bad)?;
@@ -560,6 +579,29 @@ fn sync_command(args: &Value) -> PtResult<Command> {
     }
     let a: Args = serde_json::from_value(args.clone()).map_err(|_| bad())?;
     match a.action {
+        Action::PublicBrief
+            if a.refresh == Some(true)
+                && map.keys().all(|k| {
+                    matches!(
+                        k.as_str(),
+                        "action" | "id" | "repo" | "ref" | "base" | "instructions" | "refresh"
+                    )
+                }) =>
+        {
+            let branch = a.branch.ok_or_else(bad)?;
+            let instructions = a.instructions.ok_or_else(bad)?;
+            instructions.validate(&branch)?;
+            Ok(Command::PublicBrief(Box::new(
+                papertiger_core::BriefRequest {
+                    seq: parse_task_selector(&a.id.ok_or_else(bad)?)?,
+                    repo: a.repo,
+                    base: a.base,
+                    branch,
+                    instructions,
+                    refresh: true,
+                },
+            )))
+        }
         Action::Resolve
             if map.keys().all(|k| {
                 matches!(
@@ -646,18 +688,23 @@ fn sync_command(args: &Value) -> PtResult<Command> {
             Ok(Command::Swoop(Box::new(req)))
         }
         Action::Intake
-            if a.conflict_id.is_none()
-                && a.resolution.is_none()
-                && a.value.is_none()
-                && a.id.is_none()
-                && a.dry_run.is_none()
-                && a.rev.is_none()
-                && a.revoke.is_none()
-                && a.fields.is_none()
-                && a.recover.is_none()
-                && a.since.is_none()
-                && a.required.is_none()
-                && a.snapshot.is_none() =>
+            if map.keys().all(|k| {
+                matches!(
+                    k.as_str(),
+                    "action"
+                        | "repo"
+                        | "issue"
+                        | "attach"
+                        | "parent"
+                        | "plan"
+                        | "kind"
+                        | "create"
+                        | "scan"
+                        | "state"
+                        | "confirm"
+                        | "adopt_plain"
+                )
+            }) =>
         {
             let req = papertiger_ops::IntakeRequest {
                 repo: a.repo,

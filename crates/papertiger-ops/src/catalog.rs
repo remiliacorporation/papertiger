@@ -319,10 +319,10 @@ pub const VERBS: &[VerbSpec] = &[
         name: "public-brief",
         aliases: &[],
         group: "multiplayer",
-        summary: "Disabled pending verified public inputs",
-        usage: "papertiger public-brief <id> [--repo <owner/repo>]",
+        summary: "GET and recheck target and issue; render reviewed patch or draft-only worker instructions",
+        usage: "papertiger public-brief <id> [--repo OWNER/REPO] --ref BRANCH [--base SHA] --instructions FILE|- --refresh",
         read_only: true,
-        example: "papertiger public-brief <id>",
+        example: "papertiger public-brief <id> --ref main --instructions worker.json --refresh",
     },
     // Plans, Routing, Maintenance & Discovery
     VerbSpec {

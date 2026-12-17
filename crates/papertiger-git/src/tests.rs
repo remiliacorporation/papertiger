@@ -139,3 +139,41 @@ fn plumbing_resolves_revs_ranges_and_diffs() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+#[test]
+fn branch_validation_rejects_option_and_revision_syntax() {
+    for bad in [
+        "-main",
+        "refs/heads/main",
+        "topic..other",
+        "a@{1}",
+        "HEAD~1",
+        "$branch",
+        "abc.lock",
+        "bad//name",
+        "bad/",
+        "a;echo",
+        "a b",
+        "a/.git",
+    ] {
+        assert!(papertiger_core::validate_branch(bad).is_err(), "{bad}");
+    }
+    papertiger_core::validate_branch("release/1.2").unwrap();
+}
+#[test]
+fn offline_git_does_not_lazy_fetch() {
+    let origin = temp_dir("promisor-origin");
+    let checkout = temp_dir("promisor-checkout");
+    git(&origin, &["init", "-b", "main"]);
+    git(&origin, &["commit", "--allow-empty", "-m", "test fixture"]);
+    let oid = current_head(&origin).unwrap();
+    git(&checkout, &["init", "-b", "main"]);
+    git(
+        &checkout,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    );
+    git(&checkout, &["config", "remote.origin.promisor", "true"]);
+    assert_eq!(commit_exists(&checkout, &oid), Some(false));
+    assert!(resolve_commit_spec(&checkout, &oid).is_err());
+    std::fs::remove_dir_all(origin).unwrap();
+    std::fs::remove_dir_all(checkout).unwrap();
+}

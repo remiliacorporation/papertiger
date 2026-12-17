@@ -63,13 +63,16 @@ fn display(db: &Connection, mut d: PublicDraft) -> PtResult<PublicDraft> {
     Ok(d)
 }
 pub(super) fn require_publishable(db: &Connection, seq: i64, dest: &str) -> PtResult<PublicDraft> {
+    eligible(db, seq, dest, None)
+}
+fn eligible(db: &Connection, seq: i64, dest: &str, native: Option<i64>) -> PtResult<PublicDraft> {
     RepoSlug::parse(dest)?;
     guard_bytes(db, dest)?;
     let t = load_task_core(db, seq)?;
     policy(db, t.task_id)?;
     let d = load(db, seq)?
         .ok_or_else(|| PtError::conflict("author public fields for every included task first"))?;
-    if d.state!="curated" || d.contract.kind!=t.kind || d.contract.revision_digest()!=d.revision || db.query_row("SELECT EXISTS(SELECT 1 FROM work_conflicts WHERE work_uid=?1 AND status='open') OR EXISTS(SELECT 1 FROM work_legacy WHERE work_uid=?1 AND reviewed_at IS NULL) OR EXISTS(SELECT 1 FROM work_bindings b LEFT JOIN work_observations o USING(binding_id) WHERE work_uid=?1 AND (identity_state IN ('legacy','ambiguous') OR (identity_state='confirmed' AND (base_revision IS NULL OR last_error IS NOT NULL OR o.binding_id IS NULL)))) OR EXISTS(SELECT 1 FROM sync_outbox WHERE work_uid=?1 AND state IN ('sending','received','uncertain'))",[&d.contract.uid],|r|r.get::<_,bool>(0)).map_err(map_sql_err)? {return Err(PtError::conflict("public review or binding repair required"));}
+    if d.state!="curated" || d.contract.kind!=t.kind || d.contract.revision_digest()!=d.revision || db.query_row("SELECT EXISTS(SELECT 1 FROM work_conflicts WHERE work_uid=?1 AND status='open' AND (binding_id IS NOT ?2 OR field NOT IN ('unconfirmed_base','raw_drift'))) OR EXISTS(SELECT 1 FROM work_legacy WHERE work_uid=?1 AND reviewed_at IS NULL) OR EXISTS(SELECT 1 FROM work_bindings b LEFT JOIN work_observations o USING(binding_id) WHERE work_uid=?1 AND (identity_state IN ('legacy','ambiguous') OR (identity_state='confirmed' AND ((base_revision IS NULL AND b.binding_id IS NOT ?2) OR last_error IS NOT NULL OR o.binding_id IS NULL)))) OR EXISTS(SELECT 1 FROM sync_outbox WHERE work_uid=?1 AND state IN ('sending','received','uncertain'))",params![d.contract.uid,native],|r|r.get::<_,bool>(0)).map_err(map_sql_err)? {return Err(PtError::conflict("public review or binding repair required"));}
     if db.query_row("SELECT EXISTS(SELECT 1 FROM work_revisions WHERE work_uid=?1 AND revision_digest=?2 AND source='github_review') AND NOT EXISTS(SELECT 1 FROM work_bindings WHERE work_uid=?1 AND repository=?3 AND body_mode='owned_plain')",params![d.contract.uid,d.revision,dest],|r|r.get::<_,bool>(0)).map_err(map_sql_err)?{return Err(PtError::conflict("review remote changes locally before sharing to another repository"));}
     display(db, d)
 }
@@ -487,5 +490,106 @@ impl Store {
         )?;
         db.commit().map_err(map_sql_err)?;
         Ok(p.report(hash, true))
+    }
+}
+
+use papertiger_core::{BriefInputs, PublicPrerequisite, TaskStatus, WorkerPolicy};
+fn brief_gap() -> PtError {
+    PtError::conflict(
+        "refresh and review the selected issue and all public prerequisites before delegation",
+    )
+}
+fn observed_digest(db: &Connection, b: &WorkBinding) -> PtResult<String> {
+    db.query_row("SELECT remote_digest FROM work_observations WHERE binding_id=?1 AND last_error IS NULL AND remote_digest IS NOT NULL",[b.binding_id],|r|r.get(0)).optional().map_err(map_sql_err)?.ok_or_else(brief_gap)
+}
+impl Store {
+    /// A fresh read snapshot, not an outbound authorization. A native issue may be observed
+    /// without owning its body, but the adapter must verify the reviewed raw hash and check.
+    pub fn brief_inputs(
+        &self,
+        seq: i64,
+        repo: &str,
+        policy: WorkerPolicy,
+    ) -> PtResult<BriefInputs> {
+        let db = self.conn.unchecked_transaction().map_err(map_sql_err)?;
+        let task = load_task_core(&db, seq)?;
+        if !task.status.is_open() {
+            return Err(brief_gap());
+        }
+        let all = bindings(
+            &db,
+            "work_uid=(SELECT work_uid FROM task_work_bindings WHERE task_id=?1)",
+            [task.task_id],
+        )?;
+        let binding = all
+            .iter()
+            .find(|b| {
+                b.repository.eq_ignore_ascii_case(repo)
+                    && b.identity_state == papertiger_core::IdentityState::Confirmed
+            })
+            .cloned();
+        if (!all.is_empty() || policy == WorkerPolicy::Redtape) && binding.is_none() {
+            return Err(brief_gap());
+        }
+        let native = if policy == WorkerPolicy::Redtape {
+            binding.as_ref().map(|b| b.binding_id)
+        } else {
+            None
+        };
+        let draft = eligible(&db, seq, repo, native)?;
+        if db.query_row("SELECT EXISTS(SELECT 1 FROM work_conflicts WHERE work_uid=?1 AND resolution IS NULL AND (binding_id IS NOT ?2 OR field NOT IN ('unconfirmed_base','raw_drift'))) OR EXISTS(SELECT 1 FROM gates WHERE task_id=?3 AND kind='external' AND status='open') OR EXISTS(SELECT 1 FROM tasks WHERE parent_id=?3 AND status!='done') OR EXISTS(SELECT 1 FROM work_bindings b LEFT JOIN work_observations o USING(binding_id) WHERE work_uid=?1 AND (identity_state!='confirmed' OR (b.binding_id IS NOT ?2 AND (b.base_revision IS NOT ?4 OR o.remote_digest IS NOT b.base_remote_digest)) OR (repository!=?5 AND o.blocking_count>0)))",params![draft.contract.uid,native,task.task_id,draft.revision,repo],|r|r.get::<_,bool>(0)).map_err(map_sql_err)?{return Err(brief_gap());}
+        let remote_digest = binding
+            .as_ref()
+            .map(|b| observed_digest(&db, b))
+            .transpose()?;
+        let mut deps=list(&db,"SELECT seq FROM tasks JOIN deps ON tasks.task_id=deps.depends_on WHERE deps.task_id=?1",task.task_id)?.into_iter().collect::<BTreeSet<_>>();
+        for uid in &draft.contract.needs_uids {
+            deps.insert(db.query_row("SELECT seq FROM tasks JOIN task_work_bindings USING(task_id) WHERE work_uid=?1",[uid],|r|r.get(0)).optional().map_err(map_sql_err)?.ok_or_else(brief_gap)?);
+        }
+        let mut prerequisites = vec![];
+        let mut prerequisite_bindings = vec![];
+        for dep in deps {
+            let t = load_task_core(&db, dep)?;
+            if t.status != TaskStatus::Done {
+                return Err(brief_gap());
+            }
+            super::proof::require_current(&db, t.task_id)?;
+            let b = single_binding(
+                &db,
+                "work_uid=(SELECT work_uid FROM task_work_bindings WHERE task_id=?1)",
+                [t.task_id],
+            )?
+            .ok_or_else(brief_gap)?;
+            let d = require_publishable(&db, dep, &b.repository)?;
+            let subject:String=db.query_row("SELECT r.subject_commit FROM work_items w JOIN gates g ON w.proof_gate_id=g.gate_id JOIN evidence_receipts r ON r.receipt_id=g.resolution_receipt_id JOIN work_bindings b USING(work_uid) JOIN work_observations o USING(binding_id) WHERE b.binding_id=?1 AND w.revision_digest=b.base_revision AND b.base_remote_digest=o.remote_digest AND w.hold_count=0 AND r.outcome='pass' AND r.work_proof_epoch=w.proof_epoch AND r.work_proof_digest=w.proof_digest",[b.binding_id],|r|r.get(0)).optional().map_err(map_sql_err)?.ok_or_else(brief_gap)?;
+            papertiger_core::validate_oid(&subject)?;
+            let evidence = format!("https://github.com/{}/commit/{subject}", b.repository);
+            if !d.contract.proof.contains(&evidence) {
+                return Err(brief_gap());
+            }
+            prerequisites.push(PublicPrerequisite {
+                title: d.title,
+                outcome: d.contract.outcome,
+                evidence,
+            });
+            let digest = observed_digest(&db, &b)?;
+            prerequisite_bindings.push((b, digest));
+        }
+        Ok(BriefInputs {
+            contract: draft.contract,
+            generation: draft.generation,
+            binding,
+            remote_digest,
+            prerequisites,
+            prerequisite_bindings,
+        })
+    }
+    pub fn check_public_bytes(&self, s: &SessionInfo, text: &str) -> PtResult<()> {
+        if !s.session_key.is_empty()
+            && papertiger_core::privacy::decoded(text).contains(&s.session_key)
+        {
+            return Err(PtError::leak("current session identifier in output"));
+        }
+        guard_bytes(&self.conn, text)
     }
 }

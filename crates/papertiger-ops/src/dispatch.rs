@@ -262,10 +262,7 @@ pub enum Command {
         include_resolved: bool,
     },
     ResolveConflict(Box<papertiger_core::ResolveRequest>),
-    PublicBrief {
-        seq: i64,
-        repo: Option<String>,
-    },
+    PublicBrief(Box<papertiger_core::BriefRequest>),
     RouteShow,
     RouteSet {
         target: PathBuf,
@@ -323,6 +320,7 @@ pub enum Outcome {
     ClaimEmpty,
     Evidence(Vec<EvidenceJudgment>),
 
+    PublicBrief(papertiger_core::WorkerBrief),
     Public(Box<papertiger_core::PublicDraft>),
     Share(papertiger_core::ShareReport),
     Intake(Box<IntakeReport>),
@@ -404,6 +402,17 @@ pub fn execute_github(
             Ok(Outcome::Conflicts(vec![
                 papertiger_github::sync::resolve_conflict(&mut store, &ctx.session, gh, &req)?,
             ]))
+        }
+        Command::PublicBrief(req) => {
+            let slug = resolve_github_repo(&ctx.cwd, req.repo.as_deref())?;
+            let store = Store::open_read_only(ctx.resolve().db_path)?;
+            Ok(Outcome::PublicBrief(papertiger_github::verified_brief(
+                &store,
+                &ctx.session,
+                gh,
+                &slug,
+                &req,
+            )?))
         }
         Command::Share { seq, repo, confirm } => {
             let slug = resolve_github_repo(&ctx.cwd, repo.as_deref())?;
@@ -598,9 +607,9 @@ pub fn execute(ctx: &AppContext, cmd: Command) -> PtResult<Outcome> {
         } else {
             Store::open_read_only(&res.db_path)?.public_draft(seq)?
         }))),
-        Command::PublicBrief { .. } => Err(PtError::invalid(
-            "public-brief is disabled pending explicit review safeguards; sync is pull-only",
-        )),
+        Command::PublicBrief(_) => {
+            execute_github(ctx, cmd, &GhCliTransport::<ProcessGh>::default())
+        }
         Command::Audit { deep } => {
             let store = Store::open_read_only(&res.db_path)?;
             Ok(Outcome::Audit(store.audit(deep)?))

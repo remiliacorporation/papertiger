@@ -461,55 +461,6 @@ pub use crate::issue_body::{
     parse_issue_body, render_github_markdown,
 };
 
-/// Render a self-contained public brief (400-1200 tokens) for a local or cloud worker
-/// with nothing installed. Checked by `validate_public()` before leaving.
-pub fn render_public_brief(
-    contract: &WorkContract,
-    repository: &str,
-    base_commit: Option<&str>,
-    issue_url: Option<&str>,
-    dependency_outcomes: &[(String, String)],
-) -> PtResult<String> {
-    contract.validate_public()?;
-    require_leak_free("repository", repository)?;
-    if let Some(url) = issue_url {
-        require_leak_free("issue URL", url)?;
-    }
-    for (title, outcome) in dependency_outcomes {
-        require_leak_free("dependency title", title)?;
-        require_leak_free("dependency outcome", outcome)?;
-    }
-
-    let mut out = String::new();
-    out.push_str(&format!("# {}\n\n", contract.title.trim()));
-    out.push_str(&format!("- Repository: `{repository}`\n"));
-    if let Some(base) = base_commit {
-        out.push_str(&format!("- Base commit: `{base}`\n"));
-    }
-    if let Some(url) = issue_url {
-        out.push_str(&format!("- Reference: {url}\n"));
-    }
-    out.push_str(&format!(
-        "- Contract digest: `{}`\n\n",
-        &contract.revision_digest()[..16]
-    ));
-
-    out.push_str(&render_github_markdown(contract)?);
-
-    if !dependency_outcomes.is_empty() {
-        out.push_str("\n## Completed Prerequisites\n\n");
-        for (title, outcome) in dependency_outcomes {
-            out.push_str(&format!("- **{title}**: {outcome}\n"));
-        }
-    }
-
-    out.push_str("\n## Return Contract\n\n");
-    out.push_str("- Open or update a pull request against the repository's default branch.\n");
-    out.push_str("- Follow the repository's pull request template and required checks.\n");
-    out.push_str("- State what changed, which checks ran, and any unverified limitations.\n");
-    Ok(out)
-}
-
 impl ObservedPr {
     pub fn is_reviewable(&self) -> bool {
         self.detail_confirmed

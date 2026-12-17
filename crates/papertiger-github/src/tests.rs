@@ -58,6 +58,9 @@ struct MockGitHub {
     state: Mutex<MockState>,
 }
 impl GitHubTransport for MockGitHub {
+    fn branch_tip(&self, _repo: &str, _branch: &str) -> PtResult<String> {
+        Ok("a".repeat(40))
+    }
     fn pull_reads(&self) -> PtResult<&dyn crate::pulls::PullReads> {
         Err(PtError::external("fixture has no pull inventory"))
     }
@@ -1253,4 +1256,155 @@ fn each_typed_resolution_converges_after_two_refreshes() {
     }
     assert_eq!(st.load_task(1).unwrap().title, "Private");
     assert!(st.audit(true).unwrap().ok);
+}
+#[test]
+fn brief_verifies_selected_branch_and_refuses_stale_or_private_work() {
+    use papertiger_core::{BriefRequest, PublicEdit};
+    let mut st = Store::open_in_memory().unwrap();
+    let s = sess("worker");
+    let repo = "org/demo";
+    let gh = MockGitHub::default();
+    gh.state
+        .lock()
+        .unwrap()
+        .issues
+        .insert((1, 1), snapshot(repo, 1, 1));
+    st.plan_add(
+        &s,
+        &NewPlan {
+            slug: "work".into(),
+            title: "Work".into(),
+            intent: String::new(),
+        },
+    )
+    .unwrap();
+    st.task_add(
+        &s,
+        &NewTask {
+            title: "Private details".into(),
+            intent: String::new(),
+            kind: TaskKind::Feature,
+            plan: Some("work".into()),
+            parent_seq: None,
+            needs_seqs: vec![],
+            tags: vec![],
+            priority: Priority::Next,
+            request_id: None,
+        },
+    )
+    .unwrap();
+    let draft = st
+        .edit_public(
+            &s,
+            1,
+            &PublicEdit {
+                title: Some("Startup guide".into()),
+                outcome: Some("Explain setup".into()),
+                acceptance: Some(vec!["Guide is readable".into()]),
+                scope: Some(vec!["docs/".into()]),
+                verification: Some(vec!["git diff --check".into()]),
+                proof: Some(vec!["Diff check exit status".into()]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let mut req=BriefRequest{seq:1,repo:Some(repo.into()),refresh:true,branch:"release/1".into(),base:Some("a".repeat(40)),instructions:serde_json::from_value(json!({"tools":["git 2.45"],"bootstrap":["git status"],"owned":["docs/"],"exclusions":[],"new_paths":[],"shared":[],"shared_editor":"none","neighbors":[],"scanned_at":"2026-12-17T00:00:00Z","coverage":"complete","branch":"worker/docs","review_utc":"2026-12-17T01:00:00Z","time_stop":"30 minutes","spend_stop":"zero","integration_owner":"maintainer","return_channel":"review thread","policy":"plain","allow_draft":false})).unwrap()};
+    let brief = crate::verified_brief(&st, &s, &gh, repo, &req).unwrap();
+    assert_eq!(
+        brief.digest,
+        papertiger_core::sha256_hex(brief.markdown.as_bytes())
+    );
+    for good in [
+        "unfiled",
+        "--branch release/1",
+        "git diff --check",
+        "Return a patch",
+        "git switch -c worker/docs",
+        &"a".repeat(40),
+    ] {
+        assert!(brief.markdown.contains(good));
+    }
+    for bad in [
+        "Private details",
+        &s.session_key,
+        &draft.contract.uid,
+        "<!--",
+    ] {
+        assert!(!brief.markdown.contains(bad));
+    }
+    req.base = Some("b".repeat(40));
+    assert!(crate::verified_brief(&st, &s, &gh, repo, &req).is_err());
+    req.base = None;
+    req.instructions.tools.clear();
+    assert!(crate::verified_brief(&st, &s, &gh, repo, &req).is_err());
+    req.instructions.tools.push("git 2.45".into());
+    let mut snap = snapshot(repo, 1, 1);
+    snap.title = draft.title;
+    snap.body = Some(draft.body);
+    gh.state.lock().unwrap().issues.insert((1, 1), snap.clone());
+    let graph = observe_graph(&gh, std::slice::from_ref(&snap.key), ScanBudget::default()).unwrap();
+    let (observation, holds) = crate::intake::projection(&snap, &graph, 0).unwrap();
+    let mut input = papertiger_core::IssueAdmission {
+        target: papertiger_core::AdmissionTarget::Attach(1),
+        key: snap.key.clone(),
+        observation,
+        holds,
+        adopt_plain: true,
+        expected: String::new(),
+    };
+    input.expected = st.admission_digest(&input).unwrap();
+    st.admit_issue(&s, &input).unwrap();
+    req.instructions.allow_draft = true;
+    let brief = crate::verified_brief(&st, &s, &gh, repo, &req).unwrap();
+    assert!(brief.markdown.contains(&snap.key.url) && brief.markdown.contains("one draft only"));
+    assert!(
+        st.brief_inputs(1, "org/other", req.instructions.policy)
+            .is_err()
+    );
+    gh.state
+        .lock()
+        .unwrap()
+        .issues
+        .get_mut(&(1, 1))
+        .unwrap()
+        .title = "Moved".into();
+    assert!(crate::verified_brief(&st, &s, &gh, repo, &req).is_err());
+    let body = "## What\nExplain setup\n## Where\n- `docs/`\n## Acceptance\nGiven a guide\nWhen opened\nThen setup is clear\n## Done-check\n```sh\ngit diff --check\n```\nExit 0\n";
+    snap.body = Some(body.into());
+    gh.state.lock().unwrap().issues.insert((1, 1), snap.clone());
+    sync_repository(&mut st, &s, &gh, repo).unwrap();
+    req.instructions.policy = papertiger_core::WorkerPolicy::Redtape;
+    req.instructions.native = Some(papertiger_core::NativeInstructions {
+        body_sha256: papertiger_core::sha256_hex(body.as_bytes()),
+        claim: "Claim in review thread".into(),
+        pin: "Pin before editing".into(),
+        task_trailer: "Task: org/demo#1".into(),
+        pin_trailer: format!("Pin: {}", "a".repeat(40)),
+        check: "git diff --check".into(),
+        expected_exit: 0,
+        match_text: None,
+    });
+    let native = crate::verified_brief(&st, &s, &gh, repo, &req).unwrap();
+    assert!(
+        native.markdown.contains("Task: org/demo#1") && native.markdown.contains("expect exit 0")
+    );
+    req.instructions.native.as_mut().unwrap().expected_exit = 1;
+    assert!(crate::verified_brief(&st, &s, &gh, repo, &req).is_err());
+    st.task_tag_add(&s, 1, "private").unwrap();
+    assert!(st.brief_inputs(1, repo, req.instructions.policy).is_err());
+}
+#[test]
+fn branch_lookup_encodes_path_and_checks_exact_name() {
+    let mut runner = Recording::default();
+    runner.set(
+        "repos/org/demo/branches/release%2F1",
+        json!({"name":"release/1","commit":{"sha":"b".repeat(40)}}),
+    );
+    let gh = GhCliTransport::new(runner);
+    assert_eq!(
+        gh.branch_tip("org/demo", "release/1").unwrap(),
+        "b".repeat(40)
+    );
+    assert!(gh.branch_tip("org/demo", "bad~1").is_err());
+    assert!(gh.branch_tip("org/demo/extra", "main").is_err());
 }

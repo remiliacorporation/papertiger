@@ -1669,22 +1669,44 @@ fn parse_resolve(cur: &mut Cursor<'_>) -> PtResult<CliAction> {
 }
 
 fn parse_public_brief(cur: &mut Cursor<'_>) -> PtResult<CliAction> {
-    let mut seq = None;
+    let invalid = || {
+        PtError::invalid(
+            "public-brief requires a task, --ref BRANCH --instructions FILE|- --refresh",
+        )
+    };
+    let seq = parse_task_selector(cur.next().ok_or_else(invalid)?)?;
     let mut repo = None;
+    let mut base = None;
+    let mut branch = None;
+    let mut file = None;
+    let mut refresh = false;
     while let Some(tok) = cur.next() {
-        let (f, val) = split_flag(tok);
+        let (f, v) = split_flag(tok);
         match f {
-            "--repo" => repo = Some(take_val(f, val, cur)?.to_owned()),
-            other if other.starts_with('-') => {
-                return Err(PtError::invalid(format!(
-                    "unknown flag '{other}' for public-brief"
-                )));
-            }
-            id => seq = Some(parse_task_selector(id)?),
+            "--refresh" if v.is_none() && !refresh => refresh = true,
+            "--repo" if repo.is_none() => repo = Some(required_value(f, v, cur)?.to_owned()),
+            "--base" if base.is_none() => base = Some(required_value(f, v, cur)?.to_owned()),
+            "--ref" if branch.is_none() => branch = Some(required_value(f, v, cur)?.to_owned()),
+            "--instructions" if file.is_none() => file = Some(required_value(f, v, cur)?),
+            _ => return Err(invalid()),
         }
     }
-    let seq = seq.ok_or_else(|| PtError::invalid("public-brief requires a task handle"))?;
-    Ok(CliAction::Ops(Command::PublicBrief { seq, repo }))
+    if !refresh {
+        return Err(invalid());
+    }
+    let branch = branch.ok_or_else(invalid)?;
+    papertiger_core::validate_branch(&branch)?;
+    let instructions = serde_json::from_str(&read_text_source(file.ok_or_else(invalid)?)?)?;
+    Ok(CliAction::Ops(Command::PublicBrief(Box::new(
+        papertiger_core::BriefRequest {
+            seq,
+            repo,
+            branch,
+            base,
+            instructions,
+            refresh,
+        },
+    ))))
 }
 
 fn parse_plan(cur: &mut Cursor<'_>) -> PtResult<CliAction> {

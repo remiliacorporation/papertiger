@@ -20,7 +20,7 @@ Local-first SQLite task planner with sub-millisecond FTS5 search, revision-aware
 6. **Multiplayer (zero colleague lock-in)**:
    - `papertiger swoop --repo OWNER/REPO` scans PRs, including drafts and recent merges, without writes. Compare overlaps and verify receipts manually.
    - Observe with `papertiger intake OWNER/REPO#N`. Preview an explicit `--attach <id>` or `--create --plan SLUG --kind KIND`, then confirm only the reviewed snapshot. Closed is not verified.
-   - `papertiger sync` pulls partial observations for confirmed issues only. After a restore use local `sync --recover` before reviewing remote work. Inspect `papertiger conflicts`. `public` curates local fields. `share` previews via GET; confirmation queues only. Reviewed plain issues reconcile into public fields only. `resolve` checks a fresh remote revision; differing choices await manual readback. Changed obligations require fresh local proof. Delivery and public briefs are disabled.
+   - `papertiger sync` pulls partial observations for confirmed issues only. After a restore use local `sync --recover` before reviewing remote work. Inspect `papertiger conflicts`. `public` curates local fields. `share` previews via GET; confirmation queues only. Reviewed plain issues reconcile into public fields only. `resolve` checks a fresh remote revision; differing choices await manual readback. Changed obligations require fresh local proof. `public-brief` requires explicit instructions and online `--refresh`; publication delivery is disabled.
 
 ## Discoverability & Rules
 

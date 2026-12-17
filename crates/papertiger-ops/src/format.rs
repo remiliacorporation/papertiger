@@ -582,6 +582,7 @@ fn render_agent(outcome: &Outcome) -> String {
                 let _ = writeln!(out, "gap: {gap:?}");
             }
         }
+        Outcome::PublicBrief(b) => out.push_str(&b.markdown),
         Outcome::Public(d) => {
             let _ = writeln!(
                 out,

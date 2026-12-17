@@ -62,7 +62,22 @@ Author each included task with `public <id> --title TEXT --outcome TEXT` or a st
 
 Use `conflicts` to inspect typed values, then `resolve <conflict-id> take_remote --rev TOKEN`, `keep_local` or `merged --value-json JSON` with a tagged field and value. Structural holds require observation or repair. `public-obligations` is a managed review gate: supply passing local evidence at a pinned commit. A checkbox or an issue edit is not evidence.
 
-Refresh never drains queued work, changes task prose, imports children or updates GitHub. `public` curates local fields. `share` previews via GET; confirmation queues only. Reviewed plain issues reconcile into public fields only. `resolve` checks a fresh remote revision; differing choices await manual readback. Changed obligations require fresh local proof. Delivery and public briefs are disabled. Keep manual changes on GitHub; a read followed by a write cannot guarantee that nobody else edited the issue in between.
+`papertiger public-brief <id> --repo OWNER/REPO --ref main --instructions worker.json --refresh` reads the selected repository, branch tip and any bound issue graph twice. Supply `--base SHA` to pin an expected tip. It never uses the current checkout as a base. Curate scope, acceptance, checks and proof first. An unfiled plain brief is possible only without bindings. A prerequisite needs completed local work and reviewed public commit evidence matching its managed review; missing or ambiguous evidence stops delegation. The open-head scan in the file is your reviewed input, not a live PR scan. Example instructions (replace values after review):
+
+```json
+{
+  "tools": ["Git 2.45"], "bootstrap": ["git status"],
+  "exclusions": [], "owned": ["docs/"], "new_paths": [],
+  "shared": [], "shared_editor": "none", "neighbors": [],
+  "scanned_at": "2026-12-17T00:00:00Z", "coverage": "complete",
+  "branch": "worker/guide", "review_utc": "2026-12-17T01:00:00Z",
+  "time_stop": "30 minutes", "spend_stop": "zero",
+  "integration_owner": "maintainer", "return_channel": "review thread",
+  "policy": "plain", "allow_draft": false
+}
+```
+
+Refresh never drains queued work, changes task prose, imports children or updates GitHub. `public` curates local fields. `share` previews via GET; confirmation queues only. Reviewed plain issues reconcile into public fields only. `resolve` checks a fresh remote revision; differing choices await manual readback. Changed obligations require fresh local proof. `public-brief` requires explicit instructions and online `--refresh`; publication delivery is disabled. Keep manual changes on GitHub; a read followed by a write cannot guarantee that nobody else edited the issue in between.
 
 ## Installation & Agent Harnesses
 

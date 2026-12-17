@@ -34,6 +34,7 @@ pub struct RemoteIssueSnapshot {
     pub blocked_by: Coverage<Vec<IssueEdge>>,
 }
 pub trait GitHubTransport {
+    fn branch_tip(&self, repo: &str, branch: &str) -> PtResult<String>;
     fn pull_reads(&self) -> PtResult<&dyn crate::pulls::PullReads>;
     fn repository(&self, repo: &str) -> PtResult<RepoInfo>;
     fn list_issues(&self, repo: &str, state: &str) -> PtResult<Vec<IssueKey>>;
@@ -321,6 +322,16 @@ impl<R: GhRunner> GhCliTransport<R> {
 impl<R: GhRunner> GitHubTransport for GhCliTransport<R> {
     fn pull_reads(&self) -> PtResult<&dyn crate::pulls::PullReads> {
         Ok(self)
+    }
+    fn branch_tip(&self, repo: &str, branch: &str) -> PtResult<String> {
+        RepoSlug::parse(repo)?;
+        papertiger_core::validate_branch(branch)?;
+        let encoded = branch.replace('/', "%2F");
+        let v: Value = self.get(&format!("repos/{repo}/branches/{encoded}"))?;
+        if text(&v, "name")? != branch {
+            return Err(PtError::conflict("target branch changed"));
+        }
+        sha(&v["commit"], "sha")
     }
     fn repository(&self, repo: &str) -> PtResult<RepoInfo> {
         RepoSlug::parse(repo)?;
