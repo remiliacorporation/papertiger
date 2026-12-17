@@ -258,15 +258,25 @@ impl<R: GhRunner> PullReads for GhCliTransport<R> {
         self.requests.get()
     }
     fn list_pulls(&self, repo: &str, filter: &str) -> PtResult<Vec<PullSummary>> {
-        let suffix = match filter {
-            "open" => "open",
-            "closed" => "closed&sort=updated&direction=desc",
+        let key = self.cached(repo)?.key;
+        let rows: Vec<Value> = match filter {
+            "open" => self.rows(&format!("repos/{repo}/pulls?state=open"))?,
+            "closed" => {
+                // Single newest page (50 most recently updated closed PRs) so swoop stays O(1)
+                // even on repositories with thousands of historical PRs.
+                let v: Value = self.get(&format!(
+                    "repos/{repo}/pulls?state=closed&sort=updated&direction=desc&per_page=50"
+                ))?;
+                match v {
+                    Value::Array(items) => items,
+                    _ => return Err(malformed()),
+                }
+            }
             _ => return Err(PtError::invalid("invalid PR filter")),
         };
-        let key = self.cached(repo)?.key;
         let mut ids = BTreeSet::new();
         let mut pulls = BTreeMap::new();
-        for row in self.rows(&format!("repos/{repo}/pulls?state={suffix}"))? {
+        for row in rows {
             let item = pull(&row, &key)?;
             if item.state.as_str() != filter
                 || !ids.insert(item.id)

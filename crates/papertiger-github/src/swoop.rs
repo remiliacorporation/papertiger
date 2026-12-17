@@ -343,13 +343,40 @@ pub fn swoop(gh: &dyn GitHubTransport, req: &SwoopRequest) -> PtResult<SwoopRepo
             Vec::new()
         }
     };
-    let mut roots = match gh.list_issues(repo, "open") {
+    let open_issues = match gh.list_issues(repo, "open") {
         Ok(v) => v,
         Err(_) => {
             gaps.push("open issue inventory unavailable".into());
             Vec::new()
         }
     };
+    let open_locators: BTreeSet<String> = open_issues
+        .iter()
+        .map(|k| {
+            format!(
+                "{}#{}",
+                k.repository.full_name.to_ascii_lowercase(),
+                k.number
+            )
+        })
+        .collect();
+    // Keep only closed PRs that actually merged within the cutoff window OR still reference
+    // an open issue awaiting settlement (avoiding crawling hundreds of already-settled PRs).
+    let closed: Vec<_> = closed
+        .into_iter()
+        .filter(|p| {
+            let Some(ref merged_at) = p.merged_at else {
+                return false;
+            };
+            let within_window = parse_rfc3339(merged_at).is_ok_and(|at| at >= cutoff);
+            let links_open = links(repo, &p.body)
+                .iter()
+                .any(|l| open_locators.contains(l));
+            within_window || links_open
+        })
+        .collect();
+
+    let mut roots = Vec::new();
     let mut issue_cache = BTreeMap::new();
     let mut known = BTreeSet::new();
     for p in open.iter().chain(&closed) {

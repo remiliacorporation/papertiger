@@ -1038,8 +1038,8 @@ fn pull_runner(pulls: &[Value]) -> Recording {
         json!([open]),
     );
     r.set(
-        "repos/org/repo/pulls?state=closed&sort=updated&direction=desc&per_page=100",
-        json!([closed]),
+        "repos/org/repo/pulls?state=closed&sort=updated&direction=desc&per_page=50",
+        json!(closed),
     );
     for p in pulls {
         let n = &p["number"];
