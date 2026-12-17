@@ -15,7 +15,7 @@ All notable user-visible changes are documented here. Papertiger follows
 - Schema v16 scopes issue observations and conflicts by binding and holds unverified legacy work. Upgrade v14/v15 with `init --backup NEW_PATH`. Restored v16 backups require local `sync --recover`; JSON exports are not backups.
 - Inbox review routing uses confirmed open, non-draft PRs, independently of the local commits route.
 
-- GitHub refresh is pull-only. Removed automatic sends, title adoption, child imports and task text rewrites. Publication, public briefs and conflict resolution are disabled pending explicit review safeguards.
+- GitHub refresh is pull-only. Removed automatic sends, title adoption, child imports and task text rewrites. `public` curates local fields. `share` previews via GET; confirmation queues only. Delivery, resolution and public briefs are disabled.
 
 ## [2.0.0] - 2026-12-12
 

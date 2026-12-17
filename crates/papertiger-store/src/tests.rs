@@ -975,11 +975,19 @@ fn work_fixture(store: &mut Store) -> String {
             },
         )
         .unwrap();
-    let contract = store.build_contract_from_task(1).unwrap();
     store
-        .bind_task_to_work_item(&session, 1, &contract)
+        .edit_public(
+            &session,
+            1,
+            &papertiger_core::PublicEdit {
+                title: Some("Milestone".into()),
+                outcome: Some("Document startup".into()),
+                ..Default::default()
+            },
+        )
         .unwrap()
-        .work_uid
+        .contract
+        .uid
 }
 fn bind(
     store: &mut Store,
@@ -1261,4 +1269,67 @@ fn missing_base_skipped_write_and_edit_between_reads_never_advance_base() {
             .unwrap(),
         "raw"
     );
+}
+#[test]
+fn approval_rolls_back_last_insert_and_rejects_stale_preview() {
+    use papertiger_core::{Destination, PublicEdit, RepoRef};
+    let mut st = Store::open_in_memory().unwrap();
+    work_fixture(&mut st);
+    let s = test_session("fixture");
+    let dest = Destination {
+        repo: RepoRef {
+            id: 7,
+            full_name: "org/project".into(),
+        },
+        visibility: "public".into(),
+    };
+    let p = st.preview_publication(1, &dest).unwrap();
+    st.conn.execute_batch("CREATE TEMP TRIGGER fail_queue BEFORE INSERT ON sync_outbox BEGIN SELECT RAISE(ABORT,'insert failed'); END;").unwrap();
+    assert!(st.enqueue_publication(&s, 1, &dest, &p.digest).is_err());
+    assert!(
+        st.list_work_bindings("github", "org/project")
+            .unwrap()
+            .is_empty()
+    );
+    st.conn.execute_batch("DROP TRIGGER fail_queue").unwrap();
+    for _ in 0..2 {
+        assert!(
+            st.enqueue_publication(&s, 1, &dest, &p.digest)
+                .unwrap()
+                .queued
+        );
+    }
+    assert!(
+        st.list_work_bindings("github", "org/project").unwrap()[0]
+            .base_revision
+            .is_none()
+    );
+    let counts = |st: &Store, state: &str| {
+        st.conn
+            .query_row(
+                "SELECT count(*) FROM sync_outbox WHERE state=?1",
+                [state],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(counts(&st, "pending"), 1);
+    st.task_tag_add(&s, 1, "internal").unwrap();
+    assert!(st.preview_publication(1, &dest).is_err());
+    assert_eq!(counts(&st, "quarantined"), 1);
+    st.task_tag_remove(&s, 1, "internal").unwrap();
+    assert!(st.enqueue_publication(&s, 1, &dest, &p.digest).is_err());
+    let next = st.preview_publication(1, &dest).unwrap();
+    st.enqueue_publication(&s, 1, &dest, &next.digest).unwrap();
+    st.edit_public(
+        &s,
+        1,
+        &PublicEdit {
+            revoke: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(st.preview_publication(1, &dest).is_err());
+    assert_eq!(counts(&st, "quarantined"), 2);
 }

@@ -244,10 +244,14 @@ pub enum Command {
         outcome: EvidenceOutcome,
         authority: EvidenceAuthority,
     },
+    Public {
+        seq: i64,
+        edit: Option<Box<papertiger_core::PublicEdit>>,
+    },
     Share {
         seq: i64,
         repo: Option<String>,
-        dry_run: bool,
+        confirm: Option<String>,
     },
     Intake(Box<IntakeRequest>),
     Swoop(Box<crate::SwoopRequest>),
@@ -322,6 +326,8 @@ pub enum Outcome {
     ClaimEmpty,
     Evidence(Vec<EvidenceJudgment>),
 
+    Public(Box<papertiger_core::PublicDraft>),
+    Share(papertiger_core::ShareReport),
     Intake(Box<IntakeReport>),
     Swoop(Box<crate::SwoopReport>),
     Sync(SyncReport),
@@ -396,6 +402,33 @@ pub fn execute_github(
     gh: &dyn GitHubTransport,
 ) -> PtResult<Outcome> {
     match cmd {
+        Command::Share { seq, repo, confirm } => {
+            let slug = resolve_github_repo(&ctx.cwd, repo.as_deref())?;
+            if let Some(hash) = &confirm {
+                papertiger_core::validate_sha256(hash)?;
+            }
+            let path = ctx.resolve().db_path;
+            let store = Store::open_read_only(&path)?;
+            store.public_draft_for(seq, &slug)?;
+            let info = gh.repository(&slug)?;
+            if !info.key.full_name.eq_ignore_ascii_case(&slug) {
+                return Err(PtError::conflict("destination changed"));
+            }
+            let dest = papertiger_core::Destination {
+                repo: info.key,
+                visibility: info.visibility,
+            };
+            Ok(Outcome::Share(if let Some(hash) = confirm {
+                Store::open_read_write(path)?.enqueue_publication(
+                    &ctx.session,
+                    seq,
+                    &dest,
+                    &hash,
+                )?
+            } else {
+                store.preview_publication(seq, &dest)?
+            }))
+        }
         Command::Swoop(req) => Ok(Outcome::Swoop(Box::new(papertiger_github::swoop(
             gh, &req,
         )?))),
@@ -557,11 +590,14 @@ pub fn execute(ctx: &AppContext, cmd: Command) -> PtResult<Outcome> {
                 store.list_work_conflicts(include_resolved)?,
             ))
         }
-        Command::PublicBrief { .. } | Command::Share { .. } | Command::ResolveConflict { .. } => {
-            Err(PtError::invalid(
-                "share, public-brief and resolve are disabled pending explicit review safeguards; sync is pull-only",
-            ))
-        }
+        Command::Public { seq, edit } => Ok(Outcome::Public(Box::new(if let Some(edit) = edit {
+            Store::open_read_write(&res.db_path)?.edit_public(&ctx.session, seq, &edit)?
+        } else {
+            Store::open_read_only(&res.db_path)?.public_draft(seq)?
+        }))),
+        Command::PublicBrief { .. } | Command::ResolveConflict { .. } => Err(PtError::invalid(
+            "public-brief and resolve are disabled pending explicit review safeguards; sync is pull-only",
+        )),
         Command::Audit { deep } => {
             let store = Store::open_read_only(&res.db_path)?;
             Ok(Outcome::Audit(store.audit(deep)?))
@@ -993,7 +1029,7 @@ pub fn execute(ctx: &AppContext, cmd: Command) -> PtResult<Outcome> {
                 },
             )?))
         }
-        Command::Sync { .. } | Command::Intake(_) | Command::Swoop(_) => {
+        Command::Share { .. } | Command::Sync { .. } | Command::Intake(_) | Command::Swoop(_) => {
             execute_github(ctx, cmd, &GhCliTransport::<ProcessGh>::default())
         }
         Command::Import { path } => {

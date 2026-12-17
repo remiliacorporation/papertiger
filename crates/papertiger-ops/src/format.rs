@@ -582,6 +582,51 @@ fn render_agent(outcome: &Outcome) -> String {
                 let _ = writeln!(out, "gap: {gap:?}");
             }
         }
+        Outcome::Public(d) => {
+            let _ = writeln!(
+                out,
+                "{} revision={}\n{}\n{}",
+                d.state, d.revision, d.title, d.body
+            );
+        }
+        Outcome::Share(p) => {
+            use papertiger_core::PlannedOp::*;
+            let _ = writeln!(
+                out,
+                "{} id={} visibility={} excluded={} queued={}",
+                p.destination.repo.full_name,
+                p.destination.repo.id,
+                p.destination.visibility,
+                p.excluded,
+                p.queued
+            );
+            for a in &p.actions {
+                match a {
+                    CreateIssue { slot, title, body } => {
+                        let _ = writeln!(out, "create {slot}: {title}\n{body}");
+                    }
+                    Existing {
+                        slot,
+                        url,
+                        manual_change,
+                        title,
+                        body,
+                    } => {
+                        let _ = writeln!(
+                            out,
+                            "existing {slot} {url} manual_change={manual_change}: {title}\n{body}"
+                        );
+                    }
+                    LinkSubIssue { parent, child } => {
+                        let _ = writeln!(out, "link {parent} -> child {child}");
+                    }
+                    AddBlockedBy { issue, blocker } => {
+                        let _ = writeln!(out, "{issue} blocked by {blocker}");
+                    }
+                }
+            }
+            let _ = writeln!(out, "plan {} (no sends)", p.digest);
+        }
         Outcome::Intake(report) => {
             for key in &report.issues {
                 let _ = writeln!(

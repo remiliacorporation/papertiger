@@ -222,22 +222,38 @@ fn hostile_zero_lock_in_multiplayer_acceptance_suite() {
     store
         .task_start(&onno, public_children[1], None, false)
         .unwrap();
-    let entries = store.collect_shareable_subtree(root).unwrap();
-    assert_eq!(entries.iter().filter(|(_, included)| !included).count(), 2);
     let gh = MockGitHub::default();
-    for (idx, (seq, _)) in entries
-        .into_iter()
-        .filter(|(_, included)| *included)
-        .enumerate()
-    {
-        let contract = store.build_contract_from_task(seq).unwrap();
-        let record = store.bind_task_to_work_item(&onno, seq, &contract).unwrap();
+    let entries = std::iter::once(root)
+        .chain(public_children.iter().copied())
+        .collect::<Vec<_>>();
+    for &seq in &entries {
+        store
+            .edit_public(
+                &onno,
+                seq,
+                &papertiger_core::PublicEdit {
+                    title: Some(format!("Milestone {seq}")),
+                    outcome: Some(format!("Public outcome {seq}")),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+    let dest = papertiger_core::Destination {
+        repo: key(repo, 1, 1).repository,
+        visibility: "public".into(),
+    };
+    let preview = store.preview_publication(root, &dest).unwrap();
+    assert_eq!(preview.excluded, 2);
+    assert_eq!(preview.actions.len(), 20);
+    for (idx, seq) in entries.into_iter().enumerate() {
+        let contract = store.public_draft(seq).unwrap().contract;
         let number = idx as i64 + 1;
         let node_id = format!("node_1_{number}");
         let url = format!("https://github.com/{repo}/issues/{number}");
         store
             .insert_confirmed_binding(
-                &record.work_uid,
+                &contract.uid,
                 &papertiger_store::work_store::ConfirmedIssue {
                     repository: repo,
                     repository_id: 1,
@@ -372,7 +388,7 @@ fn hostile_zero_lock_in_multiplayer_acceptance_suite() {
         .get_work_item_for_task(public_children[0])
         .unwrap()
         .unwrap();
-    assert_eq!(rec2.contract.title, "Public milestone 1");
+    assert_eq!(rec2.contract.title, "Milestone 2");
     assert!(rec2.contract.acceptance.is_empty());
     assert_eq!(
         store.load_task(public_children[0]).unwrap().title,
@@ -455,7 +471,17 @@ fn leak_guard_refuses_private_handle_or_path_before_share() {
         .seq
         .unwrap();
 
-    let err = store.build_contract_from_task(seq).unwrap_err();
+    let err = store
+        .edit_public(
+            &onno,
+            seq,
+            &papertiger_core::PublicEdit {
+                title: Some(format!("Fix {}-{} regression", 'F', 123)),
+                outcome: Some("safe".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
     assert!(store.get_work_item_for_task(seq).unwrap().is_none());
     assert_eq!(err.code, ErrorCode::LeakRefused);
 }
@@ -491,8 +517,18 @@ fn foreign_prose_unknown_section_and_crlf_remain_byte_exact() {
             },
         )
         .unwrap();
-    let contract = store.build_contract_from_task(1).unwrap();
-    store.bind_task_to_work_item(&actor, 1, &contract).unwrap();
+    let contract = store
+        .edit_public(
+            &actor,
+            1,
+            &papertiger_core::PublicEdit {
+                title: Some("Local title".into()),
+                outcome: Some("Local outcome".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .contract;
     let url = format!("https://github.com/{repo}/issues/1");
     let id = store
         .insert_confirmed_binding(

@@ -284,6 +284,7 @@ pub fn parse_args(raw: &[String]) -> PtResult<ParsedCli> {
         "commit" => parse_commit(&mut cur)?,
         "reference" | "ref" => parse_reference(&mut cur)?,
         "evidence" => parse_evidence(&mut cur)?,
+        "public" => parse_public(&mut cur)?,
         "share" => parse_share(&mut cur)?,
         "swoop" => parse_swoop(&mut cur)?,
         "intake" => parse_intake(&mut cur)?,
@@ -1472,25 +1473,104 @@ fn parse_evidence(cur: &mut Cursor<'_>) -> PtResult<CliAction> {
     )))
 }
 
+fn required_value<'a>(f: &str, v: Option<&'a str>, cur: &mut Cursor<'a>) -> PtResult<&'a str> {
+    let t = take_val(f, v, cur)?;
+    if t.trim().is_empty() || t.starts_with("--") {
+        return Err(PtError::invalid("missing flag value"));
+    }
+    Ok(t)
+}
+fn parse_public(cur: &mut Cursor<'_>) -> PtResult<CliAction> {
+    use papertiger_core::PublicEdit;
+    let seq = parse_task_selector(
+        cur.next()
+            .ok_or_else(|| PtError::invalid("public requires a task"))?,
+    )?;
+    let mut e = PublicEdit::default();
+    let mut file = None;
+    let mut cleared = std::collections::BTreeSet::new();
+    while let Some(tok) = cur.next() {
+        let (f, v) = split_flag(tok);
+        if f == "--revoke" && v.is_none() && !e.revoke {
+            e.revoke = true;
+            continue;
+        }
+        let val = required_value(f, v, cur)?.to_owned();
+        match f {
+            "--rev" if e.rev.is_none() => e.rev = Some(val),
+            "--file" if file.is_none() => file = Some(val),
+            "--title" if e.title.is_none() => e.title = Some(val),
+            "--outcome" if e.outcome.is_none() => e.outcome = Some(val),
+            _ => {
+                let name = if f == "--clear" {
+                    val.as_str()
+                } else {
+                    f.trim_start_matches("--")
+                };
+                let (field, key) = match name {
+                    "acceptance" => (&mut e.acceptance, "acceptance"),
+                    "scope" => (&mut e.scope, "scope"),
+                    "verification" | "check" => (&mut e.verification, "verification"),
+                    "proof" => (&mut e.proof, "proof"),
+                    _ => return Err(PtError::invalid("unexpected public argument")),
+                };
+                if !f.starts_with("--") || cleared.contains(key) {
+                    return Err(PtError::invalid("invalid public field"));
+                }
+                if f == "--clear" {
+                    if field.is_some() {
+                        return Err(PtError::invalid("cannot clear and replace"));
+                    }
+                    cleared.insert(key);
+                    *field = Some(vec![]);
+                } else {
+                    field.get_or_insert_default().push(val);
+                }
+            }
+        }
+    }
+    if let Some(path) = file {
+        let rev = e.rev.take();
+        if e != PublicEdit::default() {
+            return Err(PtError::invalid("file replaces field arguments"));
+        }
+        e = serde_json::from_str(&read_text_source(&path)?)?;
+        if rev.is_some() {
+            if e.rev.is_some() {
+                return Err(PtError::invalid("duplicate revision"));
+            }
+            e.rev = rev;
+        }
+    }
+    Ok(CliAction::Ops(Command::Public {
+        seq,
+        edit: (e != PublicEdit::default()).then(|| Box::new(e)),
+    }))
+}
 fn parse_share(cur: &mut Cursor<'_>) -> PtResult<CliAction> {
     let mut seq = None;
     let mut repo = None;
-    let mut dry_run = false;
+    let mut confirm = None;
+    let mut dry = false;
     while let Some(tok) = cur.next() {
-        let (f, val) = split_flag(tok);
+        let (f, v) = split_flag(tok);
         match f {
-            "--repo" => repo = Some(take_val(f, val, cur)?.to_owned()),
-            "--dry-run" => dry_run = true,
-            other if other.starts_with('-') => {
-                return Err(PtError::invalid(format!(
-                    "unknown flag '{other}' for share"
-                )));
+            "--repo" if repo.is_none() => repo = Some(required_value(f, v, cur)?.into()),
+            "--confirm" if !dry && confirm.is_none() => {
+                confirm = Some(papertiger_core::validate_sha256(required_value(
+                    f, v, cur,
+                )?)?)
             }
-            id => seq = Some(parse_task_selector(id)?),
+            "--dry-run" if v.is_none() && !dry && confirm.is_none() => dry = true,
+            id if !id.starts_with('-') && seq.is_none() => seq = Some(parse_task_selector(id)?),
+            _ => return Err(PtError::invalid("invalid share arguments")),
         }
     }
-    let seq = seq.ok_or_else(|| PtError::invalid("share requires a task handle (e.g. G-447)"))?;
-    Ok(CliAction::Ops(Command::Share { seq, repo, dry_run }))
+    Ok(CliAction::Ops(Command::Share {
+        seq: seq.ok_or_else(|| PtError::invalid("share requires a task"))?,
+        repo,
+        confirm,
+    }))
 }
 
 fn parse_init(cur: &mut Cursor<'_>) -> PtResult<CliAction> {

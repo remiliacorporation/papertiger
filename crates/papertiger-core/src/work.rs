@@ -50,11 +50,29 @@ impl WorkContract {
     pub fn validate_public(&self) -> PtResult<()> {
         require_leak_free("public title", &self.title)?;
         require_leak_free("public outcome", &self.outcome)?;
+        if self.title.trim().is_empty()
+            || self.title.trim() != self.title
+            || self.title.chars().any(char::is_control)
+            || self.outcome.trim().is_empty()
+            || self.outcome.trim() != self.outcome
+            || self.outcome.chars().any(|c| c.is_control() && c != '\n')
+            || self
+                .acceptance
+                .iter()
+                .map(|a| &a.text)
+                .chain(self.proof.iter())
+                .chain(self.verification.iter().map(|v| &v.check))
+                .any(|s| s.trim().is_empty() || s.chars().any(char::is_control))
+        {
+            return Err(crate::PtError::invalid(
+                "nonblank plain public fields required",
+            ));
+        }
         for a in &self.acceptance {
             require_leak_free("acceptance criterion", &a.text)?;
         }
         for s in &self.scope {
-            require_leak_free("scope path", s)?;
+            crate::privacy::validate_scope(s)?;
         }
         for v in &self.verification {
             require_leak_free("verification check", &v.check)?;

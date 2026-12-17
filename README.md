@@ -58,7 +58,9 @@ Use repeated `--required CONTEXT@APP_ID` to add constraints, not replace policy.
 
 A refresh retains the observed title, nullable body, remote timestamp and digest separately from local task text. Only a plain body that renders back to exactly the same bytes and fields qualifies as a complete plain projection. That does not grant ownership. Hand-written and form-style Redtape tasks, generated packs, comments, unknown sections and free prose remain observation-only. A Done-check is untrusted text, not a command to run or evidence of success.
 
-Refresh never drains queued work, changes task prose, imports children or updates GitHub. `share`, `resolve` and `public-brief` are disabled during the publication safety transition. Keep manual changes on GitHub; a read followed by a write cannot guarantee that nobody else edited the issue in between.
+Author each included task with `public <id> --title TEXT --outcome TEXT` or a strict JSON `--file`. Lists replace prior values. Review the exact destination, visibility, issue bytes and native edges with `share <id> --repo OWNER/REPO`; repeat with `--confirm PLAN_SHA256` to queue locally. `public <id> --revoke` cancels unsent work, not remote history. Review prose yourself: pattern checks cannot recognize all private content.
+
+Refresh never drains queued work, changes task prose, imports children or updates GitHub. `public` curates local fields. `share` previews via GET; confirmation queues only. Delivery, resolution and public briefs are disabled. Keep manual changes on GitHub; a read followed by a write cannot guarantee that nobody else edited the issue in between.
 
 ## Installation & Agent Harnesses
 

@@ -293,3 +293,41 @@ fn pack_requires_marker_and_label_not_btl_handle() {
         );
     }
 }
+#[test]
+fn privacy_covers_unc_temp_drives_home_mount_uuid_and_session_forms() {
+    for bad in [
+        r"\\server\share",
+        "//host/share",
+        "x=/tmp/secret",
+        "`/var/folders/x`",
+        "(/f/work)",
+        "[a](file:///Users/u)",
+        "~\\x",
+        "\u{2603}_g-19_",
+        "F%2d123",
+        "papertiger://local",
+        "--session sample",
+        "CODEX_THREAD_ID=sample",
+        "cursor:sample",
+        "0123456789abcdef0123456789abcdef",
+    ] {
+        assert!(find_leak(bad).is_some(), "{bad}");
+        assert!(
+            !require_leak_free("text", bad)
+                .unwrap_err()
+                .to_string()
+                .contains(bad)
+        );
+    }
+    for good in [
+        "https://github.com/a/repo/issues/1",
+        "RFC-123 src/x.rs #3",
+        &"a".repeat(40),
+        &"9".repeat(64),
+    ] {
+        assert!(find_leak(good).is_none(), "{good}");
+    }
+    for bad in ["/src", "a//b", "dir/../x", "dir/%2e%2e/x", "*.rs"] {
+        assert!(privacy::validate_scope(bad).is_err());
+    }
+}

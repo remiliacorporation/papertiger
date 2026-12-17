@@ -1,0 +1,413 @@
+//! The public projection and its authorization live entirely inside the authority transaction.
+use super::*;
+use papertiger_core::{
+    AcceptanceCriterion, Destination, PlannedOp, PublicDraft, PublicEdit, RepoSlug, ShareReport,
+    VerificationSpec, render_github_markdown, require_leak_free,
+};
+use std::collections::{BTreeMap, VecDeque};
+
+pub(crate) fn quarantine(db: &Connection, task: i64) -> PtResult<()> {
+    db.execute("WITH RECURSIVE tree(id) AS (SELECT ?1 UNION SELECT task_id FROM tasks JOIN tree ON parent_id=tree.id)
+    UPDATE work_items SET public_generation=public_generation+1 WHERE work_uid IN (SELECT work_uid FROM task_work_bindings WHERE task_id IN tree)",[task]).map_err(map_sql_err)?;
+    db.execute("WITH RECURSIVE tree(id) AS (SELECT ?1 UNION SELECT task_id FROM tasks JOIN tree ON parent_id=tree.id),
+    touched AS (SELECT binding_id FROM work_bindings JOIN task_work_bindings USING(work_uid) WHERE task_id IN tree)
+    UPDATE sync_outbox SET state='quarantined',last_error='policy or draft changed; review again',updated_at=?2 WHERE state IN ('pending','blocked','deferred') AND plan_digest IN (SELECT plan_digest FROM sync_outbox WHERE binding_id IN touched OR target_binding_id IN touched)",params![task,now_rfc3339()]).map_err(map_sql_err)?;
+    Ok(())
+}
+fn excluded(db: &Connection, id: i64) -> PtResult<bool> {
+    db.query_row("SELECT kind='probe' OR EXISTS(SELECT 1 FROM task_tags WHERE task_id=?1 AND lower(trim(tag)) IN ('private','local-only','internal')) FROM tasks WHERE task_id=?1",[id],|r|r.get(0)).map_err(map_sql_err)
+}
+fn policy(db: &Connection, id: i64) -> PtResult<()> {
+    let mut next = Some(id);
+    let mut seen = BTreeSet::new();
+    while let Some(t) = next {
+        if !seen.insert(t) || excluded(db, t)? {
+            return Err(PtError::conflict("publication excluded by local policy"));
+        }
+        next = db
+            .query_row("SELECT parent_id FROM tasks WHERE task_id=?1", [t], |r| {
+                r.get(0)
+            })
+            .map_err(map_sql_err)?;
+    }
+    Ok(())
+}
+pub(super) fn guard_bytes(db: &Connection, text: &str) -> PtResult<()> {
+    require_leak_free("public bytes", text)?;
+    let decoded = papertiger_core::privacy::decoded(text);
+    if db.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE length(session_key)>0 AND (instr(?1,session_key)>0 OR instr(?2,session_key)>0))",params![text,decoded],|r|r.get::<_,bool>(0)).map_err(map_sql_err)?{return Err(PtError::leak("public bytes contain a known session identifier"));}
+    Ok(())
+}
+fn load(db: &Connection, seq: i64) -> PtResult<Option<PublicDraft>> {
+    let row=db.query_row("SELECT publication_state,public_generation,revision_digest,contract_json FROM tasks JOIN task_work_bindings USING(task_id) JOIN work_items USING(work_uid) WHERE seq=?1",[seq],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get::<_,String>(3)?))).optional().map_err(map_sql_err)?;
+    let Some((state, generation, revision, json)) = row else {
+        return Ok(None);
+    };
+    let contract: WorkContract = serde_json::from_str(&json)?;
+    Ok(Some(PublicDraft {
+        state,
+        generation,
+        revision,
+        contract,
+        title: String::new(),
+        body: String::new(),
+    }))
+}
+fn display(db: &Connection, mut d: PublicDraft) -> PtResult<PublicDraft> {
+    if d.state == "curated" {
+        d.body = render_github_markdown(&d.contract)?;
+        d.title = d.contract.title.clone();
+        guard_bytes(db, &d.title)?;
+        guard_bytes(db, &d.body)?;
+    }
+    Ok(d)
+}
+pub(super) fn require_publishable(db: &Connection, seq: i64, dest: &str) -> PtResult<PublicDraft> {
+    RepoSlug::parse(dest)?;
+    guard_bytes(db, dest)?;
+    let t = load_task_core(db, seq)?;
+    policy(db, t.task_id)?;
+    let d = load(db, seq)?
+        .ok_or_else(|| PtError::conflict("author public fields for every included task first"))?;
+    if d.state!="curated" || d.contract.kind!=t.kind || d.contract.revision_digest()!=d.revision || db.query_row("SELECT EXISTS(SELECT 1 FROM work_conflicts WHERE work_uid=?1 AND status='open') OR EXISTS(SELECT 1 FROM work_legacy WHERE work_uid=?1 AND reviewed_at IS NULL) OR EXISTS(SELECT 1 FROM work_bindings b LEFT JOIN work_observations o USING(binding_id) WHERE work_uid=?1 AND (identity_state IN ('legacy','ambiguous') OR (identity_state='confirmed' AND (base_revision IS NULL OR last_error IS NOT NULL OR o.binding_id IS NULL)))) OR EXISTS(SELECT 1 FROM sync_outbox WHERE work_uid=?1 AND state IN ('sending','received','uncertain'))",[&d.contract.uid],|r|r.get::<_,bool>(0)).map_err(map_sql_err)? {return Err(PtError::conflict("public review or binding repair required"));}
+    display(db, d)
+}
+pub(super) fn save_contract(
+    db: &Connection,
+    c: &WorkContract,
+    source: &str,
+    now: &str,
+) -> PtResult<()> {
+    let json = serde_json::to_string(c)?;
+    let rev = c.revision_digest();
+    db.execute("INSERT INTO work_items(work_uid,title,contract_json,definition_digest,acceptance_digest,revision_digest,publication_state,public_generation,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,'curated',1,?7,?7) ON CONFLICT(work_uid) DO UPDATE SET title=?2,contract_json=?3,definition_digest=?4,acceptance_digest=?5,revision_digest=?6,publication_state='curated',updated_at=?7",params![c.uid,c.title,json,c.definition_digest(),c.acceptance_digest(),rev,now]).map_err(map_sql_err)?;
+    db.execute("INSERT INTO work_revisions(work_uid,revision_digest,contract_json,source,observed_at) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(work_uid,revision_digest) DO NOTHING",params![c.uid,rev,json,source,now]).map_err(map_sql_err)?;
+    Ok(())
+}
+impl Store {
+    pub fn public_draft(&self, seq: i64) -> PtResult<PublicDraft> {
+        let db = self.conn.unchecked_transaction().map_err(map_sql_err)?;
+        let d = load(&db, seq)?
+            .ok_or_else(|| PtError::not_found("no public draft; provide title and outcome"))?;
+        policy(&db, load_task_core(&db, seq)?.task_id)?;
+        display(&db, d)
+    }
+    pub fn public_draft_for(&self, seq: i64, repo: &str) -> PtResult<PublicDraft> {
+        let db = self.conn.unchecked_transaction().map_err(map_sql_err)?;
+        require_publishable(&db, seq, repo)
+    }
+    pub fn edit_public(
+        &mut self,
+        s: &SessionInfo,
+        seq: i64,
+        edit: &PublicEdit,
+    ) -> PtResult<PublicDraft> {
+        self.ensure_work_writable()?;
+        let db = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        let now = now_rfc3339();
+        upsert_session(&db, s, &now)?;
+        let t = load_task_core(&db, seq)?;
+        let old = load(&db, seq)?;
+        if let Some(rev) = &edit.rev
+            && old.as_ref().map(|d| &d.revision) != Some(rev)
+        {
+            return Err(PtError::stale("public revision changed"));
+        }
+        let empty = PublicEdit {
+            rev: edit.rev.clone(),
+            revoke: edit.revoke,
+            ..Default::default()
+        };
+        if edit.revoke != (*edit == empty) {
+            return Err(PtError::invalid("supply fields or revoke, not both"));
+        }
+        quarantine(&db, t.task_id)?;
+        if edit.revoke {
+            let d = old.ok_or_else(|| PtError::invalid("no draft to revoke"))?;
+            db.execute(
+                "UPDATE work_items SET publication_state='revoked' WHERE work_uid=?1",
+                [&d.contract.uid],
+            )
+            .map_err(map_sql_err)?;
+        } else {
+            policy(&db, t.task_id)?;
+            let uid = old
+                .as_ref()
+                .map(|d| d.contract.uid.clone())
+                .unwrap_or_else(new_uuid_v7);
+            let mut c = old
+                .filter(|d| d.state == "curated")
+                .map(|d| d.contract)
+                .unwrap_or_else(|| WorkContract {
+                    uid,
+                    schema: WORK_CONTRACT_SCHEMA.into(),
+                    kind: t.kind,
+                    title: String::new(),
+                    outcome: String::new(),
+                    acceptance: vec![],
+                    scope: vec![],
+                    verification: vec![],
+                    proof: vec![],
+                    parent_uid: None,
+                    needs_uids: vec![],
+                });
+            c.kind = t.kind;
+            if let Some(v) = &edit.title {
+                c.title = v.clone();
+            }
+            if let Some(v) = &edit.outcome {
+                c.outcome = v.clone();
+            }
+            if let Some(v) = &edit.scope {
+                c.scope = v.clone();
+            }
+            if let Some(v) = &edit.proof {
+                c.proof = v.clone();
+            }
+            if let Some(v) = &edit.acceptance {
+                c.acceptance = v
+                    .iter()
+                    .map(|text| AcceptanceCriterion {
+                        text: text.clone(),
+                        checked: false,
+                    })
+                    .collect();
+            }
+            if let Some(v) = &edit.verification {
+                c.verification = v
+                    .iter()
+                    .map(|check| VerificationSpec {
+                        check: check.clone(),
+                    })
+                    .collect();
+            }
+            guard_bytes(&db, &c.title)?;
+            guard_bytes(&db, &render_github_markdown(&c)?)?;
+            save_contract(&db, &c, "local", &now)?;
+            db.execute("INSERT INTO task_work_bindings(task_id,work_uid,bound_at) VALUES(?1,?2,?3) ON CONFLICT(task_id) DO NOTHING",params![t.task_id,c.uid,now]).map_err(map_sql_err)?;
+        }
+        let draft = display(
+            &db,
+            load(&db, seq)?.ok_or_else(|| PtError::invalid_state("draft missing"))?,
+        )?;
+        append_event(
+            &db,
+            &now,
+            &s.actor,
+            "task",
+            Some(t.task_id),
+            Some(&t.plan_slug),
+            Some(seq),
+            None,
+            "public_edit",
+            None,
+            Some(&serde_json::json!({"state":draft.state,"revision":draft.revision})),
+        )?;
+        crate::mutate::bump_revision(&db, t.task_id)?;
+        refresh_work(&db, &draft.contract.uid)?;
+        db.commit().map_err(map_sql_err)?;
+        Ok(draft)
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub(super) struct Slot {
+    pub seq: i64,
+    pub uid: String,
+    pub generation: i64,
+    pub revision: String,
+    pub binding: Option<WorkBinding>,
+    pub structural: i64,
+}
+#[derive(Serialize, Deserialize, Debug)]
+pub(super) struct Plan {
+    pub version: u8,
+    pub dest: Destination,
+    pub slots: Vec<Slot>,
+    pub actions: Vec<PlannedOp>,
+    pub excluded: usize,
+}
+impl Plan {
+    fn report(self, digest: String, queued: bool) -> ShareReport {
+        ShareReport {
+            destination: self.dest,
+            actions: self.actions,
+            excluded: self.excluded,
+            digest,
+            queued,
+        }
+    }
+}
+fn list(db: &Connection, sql: &str, id: i64) -> PtResult<Vec<i64>> {
+    db.prepare_cached(sql)
+        .map_err(map_sql_err)?
+        .query_map([id], |r| r.get(0))
+        .map_err(map_sql_err)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(map_sql_err)
+}
+fn compile_plan(db: &Connection, root: i64, dest: &Destination) -> PtResult<Plan> {
+    let repo = &dest.repo.full_name;
+    if dest.repo.id<=0 || !matches!(dest.visibility.as_str(),"public"|"internal"|"private") || db.query_row("SELECT EXISTS(SELECT 1 FROM work_bindings WHERE (repository=?1 AND repository_id!=?2) OR (repository_id=?2 AND repository!=?1)) OR EXISTS(SELECT 1 FROM meta WHERE key='sync_restore_required')",params![repo,dest.repo.id],|r|r.get::<_,bool>(0)).map_err(map_sql_err)? {return Err(PtError::conflict("review destination identity or recover restored authority first"));}
+    let mut p = Plan {
+        version: 1,
+        dest: dest.clone(),
+        slots: vec![],
+        actions: vec![],
+        excluded: 0,
+    };
+    let mut queue = VecDeque::from([root]);
+    let mut ids = BTreeMap::new();
+    let mut tasks = vec![];
+    while let Some(seq) = queue.pop_front() {
+        let task = load_task_core(db, seq)?;
+        if seq != root && excluded(db, task.task_id)? {
+            p.excluded += 1;
+            continue;
+        }
+        let draft = require_publishable(db, seq, repo)?;
+        let uid = draft.contract.uid.clone();
+        let slot = p.slots.len() + 1;
+        if ids.insert(task.task_id, slot).is_some() {
+            return Err(PtError::conflict("hierarchy cycle"));
+        }
+        queue.extend(list(
+            db,
+            "SELECT seq FROM tasks WHERE parent_id=?1 ORDER BY seq",
+            task.task_id,
+        )?);
+        let binding = single_binding(db, "work_uid=?1 AND repository=?2", [&uid, repo])?
+            .filter(|b| b.identity_state != papertiger_core::IdentityState::Pending);
+        let action = if let Some(b) = &binding {
+            let url = b
+                .remote_url
+                .clone()
+                .ok_or_else(|| PtError::conflict("unverified endpoint"))?;
+            guard_bytes(db, &url)?;
+            let manual_change=db.query_row("SELECT raw_title IS NOT ?1 OR raw_body IS NOT ?2 FROM work_observations WHERE binding_id=?3",params![draft.title,draft.body,b.binding_id],|r|r.get(0)).map_err(map_sql_err)?;
+            PlannedOp::Existing {
+                slot,
+                url,
+                manual_change,
+                title: draft.title,
+                body: draft.body,
+            }
+        } else {
+            PlannedOp::CreateIssue {
+                slot,
+                title: draft.title,
+                body: draft.body,
+            }
+        };
+        let structural = db
+            .query_row(
+                "SELECT coalesce(last_structural_event_id,0) FROM task_summary WHERE task_id=?1",
+                [task.task_id],
+                |r| r.get(0),
+            )
+            .map_err(map_sql_err)?;
+        p.actions.push(action);
+        p.slots.push(Slot {
+            seq,
+            uid,
+            generation: draft.generation,
+            revision: draft.revision,
+            binding,
+            structural,
+        });
+        tasks.push(task);
+    }
+    for t in tasks {
+        let issue = ids[&t.task_id];
+        if let Some(parent) = t.parent_id.and_then(|id| ids.get(&id)) {
+            p.actions.push(PlannedOp::LinkSubIssue {
+                parent: *parent,
+                child: issue,
+            });
+        }
+        for id in list(
+            db,
+            "SELECT depends_on FROM deps WHERE task_id=?1 ORDER BY depends_on",
+            t.task_id,
+        )? {
+            let blocker = *ids.get(&id).ok_or_else(|| {
+                PtError::conflict(
+                    "required dependency outside approved subtree; select a common root",
+                )
+            })?;
+            p.actions.push(PlannedOp::AddBlockedBy { issue, blocker });
+        }
+    }
+    Ok(p)
+}
+impl Store {
+    pub fn preview_publication(&self, root: i64, dest: &Destination) -> PtResult<ShareReport> {
+        let db = self.conn.unchecked_transaction().map_err(map_sql_err)?;
+        let p = compile_plan(&db, root, dest)?;
+        let hash = sha256_hex(&serde_json::to_vec(&p)?);
+        Ok(p.report(hash, false))
+    }
+    pub fn enqueue_publication(
+        &mut self,
+        s: &SessionInfo,
+        root: i64,
+        dest: &Destination,
+        expected: &str,
+    ) -> PtResult<ShareReport> {
+        self.ensure_work_writable()?;
+        let db = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql_err)?;
+        let now = now_rfc3339();
+        upsert_session(&db, s, &now)?;
+        let p = compile_plan(&db, root, dest)?;
+        let json = serde_json::to_string(&p)?;
+        let hash = sha256_hex(json.as_bytes());
+        if expected != hash {
+            return Err(PtError::stale("publication plan changed; preview again"));
+        }
+        if db.query_row("SELECT EXISTS(SELECT 1 FROM sync_outbox WHERE plan_digest=?1 AND state IN ('pending','blocked','deferred'))",[&hash],|r|r.get::<_,bool>(0)).map_err(map_sql_err)?{return Ok(p.report(hash,true));}
+        let mut ids = vec![0];
+        for slot in &p.slots {
+            db.execute("INSERT INTO work_bindings(work_uid,backend,repository,repository_id,identity_state,updated_at) VALUES(?1,'github',?2,?3,'pending',?4) ON CONFLICT(work_uid,backend,repository) WHERE identity_state!='ambiguous' DO NOTHING",params![slot.uid,dest.repo.full_name,dest.repo.id,now]).map_err(map_sql_err)?;
+            let id=db.query_row("SELECT binding_id FROM work_bindings WHERE work_uid=?1 AND repository=?2 AND repository_id=?3",params![slot.uid,dest.repo.full_name,dest.repo.id],|r|r.get::<_,i64>(0)).map_err(map_sql_err)?;
+            ids.push(id);
+            db.execute("UPDATE sync_outbox SET state='superseded',updated_at=?2 WHERE state IN ('pending','blocked','deferred') AND plan_digest IN (SELECT plan_digest FROM sync_outbox WHERE binding_id=?1 OR target_binding_id=?1)",params![id,now]).map_err(map_sql_err)?;
+        }
+        for (i, act) in p.actions.iter().enumerate() {
+            let (kind, n, target) = match *act {
+                PlannedOp::Existing { .. } => continue,
+                PlannedOp::CreateIssue { slot, .. } => ("create_issue", slot, None),
+                PlannedOp::LinkSubIssue { parent, child } => {
+                    ("link_sub_issue", parent, Some(ids[child]))
+                }
+                PlannedOp::AddBlockedBy { issue, blocker } => {
+                    ("add_blocked_by", issue, Some(ids[blocker]))
+                }
+            };
+            let slot = &p.slots[n - 1];
+            let payload = serde_json::to_string(act)?;
+            db.execute("INSERT INTO sync_outbox(operation_id,work_uid,binding_id,target_binding_id,op_kind,expected_revision,payload_json,payload_digest,plan_digest,plan_json,approval_generation,ordinal,state,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,'pending',?13,?13)",params![new_uuid_v7(),slot.uid,ids[n],target,kind,slot.revision,payload,sha256_hex(payload.as_bytes()),hash,json,slot.generation,i as i64,now]).map_err(map_sql_err)?;
+        }
+        let t = load_task_core(&db, root)?;
+        append_event(
+            &db,
+            &now,
+            &s.actor,
+            "task",
+            Some(t.task_id),
+            Some(&t.plan_slug),
+            Some(root),
+            None,
+            "publication_approved",
+            None,
+            Some(&serde_json::json!({"digest":hash})),
+        )?;
+        db.commit().map_err(map_sql_err)?;
+        Ok(p.report(hash, true))
+    }
+}

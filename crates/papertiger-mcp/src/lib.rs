@@ -234,12 +234,12 @@ fn handle_tools_list() -> Value {
             },
             {
                 "name": "pt_sync",
-                "description": "Pull GitHub observations only (default) or list local conflicts. Swoop scans PRs read-only. Intake observes issues; confirm a single preview to admit. Local recover revokes approvals; sharing is disabled.",
+                "description": "Pull GitHub observations only (default) or list local conflicts. Swoop scans PRs read-only. Intake observes issues; confirm a single preview to admit. Local recover revokes approvals; Public edits stay local. Share previews via GET; confirmation queues only.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "action": { "type": "string", "enum": ["sync", "conflicts","intake","swoop"], "default":"sync" },
-                        "repo": { "type": "string" }, "recover":{"type":"boolean"},
+                        "action": { "type": "string", "enum": ["sync", "conflicts","intake","swoop","public","share"], "default":"sync" },
+                        "id":{"type":"string"},"fields":{"type":"object"},"revoke":{"type":"boolean"},"rev":{"type":"string"},"dry_run":{"type":"boolean"},"repo": { "type": "string" }, "recover":{"type":"boolean"},
                         "issue":{"type":"string"},"attach":{"type":"string"},"parent":{"type":"string"},
                         "create":{"type":"boolean"},"plan":{"type":"string"},"kind":{"type":"string"},
                         "scan":{"type":"boolean"},"state":{"type":"string","enum":["open","closed","all"]},
@@ -518,6 +518,11 @@ fn sync_command(args: &Value) -> PtResult<Command> {
         #[serde(default)]
         action: Action,
         repo: Option<String>,
+        id: Option<String>,
+        fields: Option<papertiger_core::PublicEdit>,
+        revoke: Option<bool>,
+        rev: Option<String>,
+        dry_run: Option<bool>,
         recover: Option<bool>,
         issue: Option<String>,
         attach: Option<String>,
@@ -541,6 +546,8 @@ fn sync_command(args: &Value) -> PtResult<Command> {
         Conflicts,
         Intake,
         Swoop,
+        Public,
+        Share,
     }
     let bad = || PtError::invalid("invalid or unexpected pt_sync arguments");
     let map = args.as_object().ok_or_else(bad)?;
@@ -549,6 +556,40 @@ fn sync_command(args: &Value) -> PtResult<Command> {
     }
     let a: Args = serde_json::from_value(args.clone()).map_err(|_| bad())?;
     match a.action {
+        Action::Share
+            if map.keys().all(|k| {
+                matches!(k.as_str(), "action" | "id" | "repo" | "dry_run" | "confirm")
+            }) =>
+        {
+            if a.dry_run.is_some() && a.confirm.is_some() {
+                return Err(bad());
+            }
+            Ok(Command::Share {
+                seq: parse_task_selector(&a.id.ok_or_else(bad)?)?,
+                repo: a.repo,
+                confirm: a
+                    .confirm
+                    .as_deref()
+                    .map(papertiger_core::validate_sha256)
+                    .transpose()?,
+            })
+        }
+        Action::Public
+            if map
+                .keys()
+                .all(|k| matches!(k.as_str(), "action" | "id" | "fields" | "rev" | "revoke")) =>
+        {
+            let mut e = a.fields.unwrap_or_default();
+            if e.revoke || e.rev.is_some() {
+                return Err(bad());
+            }
+            e.revoke = a.revoke.unwrap_or(false);
+            e.rev = a.rev;
+            Ok(Command::Public {
+                seq: parse_task_selector(&a.id.ok_or_else(bad)?)?,
+                edit: (e != Default::default()).then(|| Box::new(e)),
+            })
+        }
         Action::Conflicts if map.keys().all(|k| k == "action") => Ok(Command::Conflicts {
             include_resolved: false,
         }),
@@ -584,7 +625,12 @@ fn sync_command(args: &Value) -> PtResult<Command> {
             Ok(Command::Swoop(Box::new(req)))
         }
         Action::Intake
-            if a.recover.is_none()
+            if a.id.is_none()
+                && a.dry_run.is_none()
+                && a.rev.is_none()
+                && a.revoke.is_none()
+                && a.fields.is_none()
+                && a.recover.is_none()
                 && a.since.is_none()
                 && a.required.is_none()
                 && a.snapshot.is_none() =>

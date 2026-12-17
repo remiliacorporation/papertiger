@@ -680,6 +680,9 @@ impl Store {
         )
         .map_err(map_sql_err)?;
 
+        if cur.kind != new_kind || new_parent_id != cur.parent_id {
+            crate::work_store::publication::quarantine(&tx, cur.task_id)?;
+        }
         let payload = serde_json::json!({
             "title": new_title,
             "kind": new_kind.as_str(),
@@ -1784,6 +1787,7 @@ impl Store {
             Some(&payload),
         )?;
         refresh_task_fts(&tx, cur.task_id)?;
+        crate::work_store::publication::quarantine(&tx, cur.task_id)?;
         tx.commit().map_err(map_sql_err)?;
         Ok(MutationReceipt {
             event_id,
@@ -1833,6 +1837,7 @@ impl Store {
             Some(&payload),
         )?;
         refresh_task_fts(&tx, cur.task_id)?;
+        crate::work_store::publication::quarantine(&tx, cur.task_id)?;
         tx.commit().map_err(map_sql_err)?;
         Ok(MutationReceipt {
             event_id,
@@ -1978,6 +1983,7 @@ impl Store {
             affected.insert(existing_dep);
         }
         refresh_tasks_and_plans(&tx, &affected, &[task.plan_id, dep.plan_id], &[])?;
+        crate::work_store::publication::quarantine(&tx, task.task_id)?;
         tx.commit().map_err(map_sql_err)?;
 
         Ok(MutationReceipt {
@@ -2036,6 +2042,7 @@ impl Store {
             affected.insert(existing_dep);
         }
         refresh_tasks_and_plans(&tx, &affected, &[task.plan_id, dep.plan_id], &[])?;
+        crate::work_store::publication::quarantine(&tx, task.task_id)?;
         tx.commit().map_err(map_sql_err)?;
 
         Ok(MutationReceipt {
@@ -3150,7 +3157,7 @@ fn check_expected_revision(conn: &Connection, task_id: i64, expected: Option<i64
     Ok(())
 }
 
-fn bump_revision(conn: &Connection, task_id: i64) -> PtResult<i64> {
+pub(crate) fn bump_revision(conn: &Connection, task_id: i64) -> PtResult<i64> {
     conn.prepare_cached("UPDATE task_summary SET revision = revision + 1 WHERE task_id=?1")
         .map_err(map_sql_err)?
         .execute([task_id])

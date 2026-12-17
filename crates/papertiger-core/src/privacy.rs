@@ -10,6 +10,7 @@ pub enum LeakClass {
     Handle,
     LocalPath,
     Uuid,
+    SessionId,
 }
 
 impl LeakClass {
@@ -17,6 +18,7 @@ impl LeakClass {
         match self {
             Self::Handle => "a private Papertiger task handle",
             Self::LocalPath => "an absolute local filesystem path",
+            Self::SessionId => "a session identifier",
             Self::Uuid => "a UUID-shaped token (session identifiers have that shape)",
         }
     }
@@ -30,96 +32,8 @@ pub struct Leak {
 
 impl fmt::Display for Leak {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} '{}'", self.class.describe(), self.span)
+        f.write_str(self.class.describe())
     }
-}
-
-/// Scan `text` for private Papertiger handles (`F-924`), local paths (`C:/`, `/home/`, `~/`),
-/// or UUID-shaped tokens that must not escape into public prose.
-pub fn find_leak(text: &str) -> Option<Leak> {
-    let chars: Vec<(usize, char)> = text.char_indices().collect();
-    let at = |index: usize| chars.get(index).map(|(_, c)| *c);
-    let before = |index: usize| index.checked_sub(1).and_then(at);
-    let byte = |index: usize| chars.get(index).map_or(text.len(), |(offset, _)| *offset);
-    let span = |start: usize, end: usize| text[byte(start)..byte(end)].to_owned();
-
-    for index in 0..chars.len() {
-        let c = chars[index].1;
-
-        // Handle: letter in GFCBPDRW, '-', digits, as a whole word.
-        if "GFCBPDRWgfcbpdrw".contains(c)
-            && !before(index).is_some_and(|p| p.is_alphanumeric() || p == '_')
-            && at(index + 1) == Some('-')
-            && at(index + 2).is_some_and(|d| d.is_ascii_digit())
-        {
-            let mut end = index + 2;
-            while at(end).is_some_and(|d| d.is_ascii_digit()) {
-                end += 1;
-            }
-            if !at(end).is_some_and(|n| n.is_alphanumeric() || n == '_') {
-                return Some(Leak {
-                    class: LeakClass::Handle,
-                    span: span(index, end),
-                });
-            }
-        }
-
-        // Local filesystem path prefix.
-        let path_boundary = !before(index)
-            .is_some_and(|p| p.is_alphanumeric() || matches!(p, '.' | '_' | '-' | '~'));
-        if path_boundary {
-            let windows_drive = c.is_ascii_alphabetic()
-                && at(index + 1) == Some(':')
-                && matches!(at(index + 2), Some('/' | '\\'));
-            let rest = &text[byte(index)..];
-            let unix_root = ["/home/", "/mnt/", "/Users/", "/root/", "~/"]
-                .iter()
-                .any(|prefix| rest.starts_with(prefix));
-            if windows_drive || unix_root {
-                let mut end = index;
-                while at(end).is_some_and(|n| !n.is_whitespace() && !"\"'`<>()[]{}".contains(n)) {
-                    end += 1;
-                }
-                return Some(Leak {
-                    class: LeakClass::LocalPath,
-                    span: span(index, end),
-                });
-            }
-        }
-
-        // UUID-shaped token (8-4-4-4-12 hex).
-        if !before(index).is_some_and(|p| p.is_ascii_hexdigit()) {
-            let shape = [8, 4, 4, 4, 12];
-            let mut cursor = index;
-            let mut matched = true;
-            for (group, length) in shape.iter().enumerate() {
-                if group > 0 {
-                    if at(cursor) != Some('-') {
-                        matched = false;
-                        break;
-                    }
-                    cursor += 1;
-                }
-                for _ in 0..*length {
-                    if !at(cursor).is_some_and(|h| h.is_ascii_hexdigit()) {
-                        matched = false;
-                        break;
-                    }
-                    cursor += 1;
-                }
-                if !matched {
-                    break;
-                }
-            }
-            if matched && !at(cursor).is_some_and(|n| n.is_ascii_hexdigit()) {
-                return Some(Leak {
-                    class: LeakClass::Uuid,
-                    span: span(index, cursor),
-                });
-            }
-        }
-    }
-    None
 }
 
 pub fn require_leak_free(field_name: &str, text: &str) -> PtResult<()> {
@@ -132,4 +46,187 @@ pub fn require_leak_free(field_name: &str, text: &str) -> PtResult<()> {
         )));
     }
     Ok(())
+}
+
+pub fn decoded(text: &str) -> String {
+    let b = text.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && let Some(hex) = text.get(i + 1..i + 3)
+            && hex.bytes().all(|c| c.is_ascii_hexdigit())
+            && let Ok(v) = u8::from_str_radix(hex, 16)
+        {
+            out.push(v);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+pub fn validate_scope(path: &str) -> PtResult<()> {
+    if path.trim() != path
+        || path.contains(['\\', ':', '%', '*', '?', '[', ']', '{', '}', '`'])
+        || path.chars().any(char::is_control)
+        || path
+            .strip_suffix('/')
+            .unwrap_or(path)
+            .split('/')
+            .any(|p| matches!(p, "" | "." | ".."))
+    {
+        return Err(PtError::invalid(
+            "scope must be a normalized repository-relative path",
+        ));
+    }
+    require_leak_free("scope", path)
+}
+pub fn find_leak(text: &str) -> Option<Leak> {
+    scan(text)
+        .or_else(|| {
+            if text.contains('%') {
+                scan(&decoded(text))
+            } else {
+                None
+            }
+        })
+        .map(|class| Leak {
+            class,
+            span: "[redacted]".into(),
+        })
+}
+fn scan(input: &str) -> Option<LeakClass> {
+    let text = input.to_ascii_lowercase();
+    let mut url = false;
+    let mut prev = None::<char>;
+    for (i, c) in text.char_indices() {
+        let s = &text[i..];
+        let b = s.as_bytes();
+        let boundary = !prev.is_some_and(char::is_alphanumeric);
+        prev = Some(c);
+        if c.is_whitespace() || "\"'`<>()[]{}".contains(c) {
+            url = false;
+        }
+        if s.starts_with("https://") && boundary && b.get(8).is_some_and(u8::is_ascii_alphanumeric)
+        {
+            url = true;
+        }
+        if s.starts_with("papertiger://") {
+            return Some(LeakClass::Handle);
+        }
+        if boundary
+            && "gfcbpdrw".contains(c)
+            && b.get(1) == Some(&b'-')
+            && b.get(2).is_some_and(u8::is_ascii_digit)
+            && !s[2..]
+                .trim_start_matches(|d: char| d.is_ascii_digit())
+                .starts_with(char::is_alphanumeric)
+        {
+            return Some(LeakClass::Handle);
+        }
+        if c.is_ascii_hexdigit()
+            && ((b.len() >= 36
+                && b[..36].iter().enumerate().all(|(n, x)| {
+                    if matches!(n, 8 | 13 | 18 | 23) {
+                        *x == b'-'
+                    } else {
+                        x.is_ascii_hexdigit()
+                    }
+                }))
+                || (boundary
+                    && b.len() >= 32
+                    && b[..32].iter().all(u8::is_ascii_hexdigit)
+                    && !s[32..].starts_with(char::is_alphanumeric)))
+        {
+            return Some(LeakClass::Uuid);
+        }
+        if !boundary {
+            continue;
+        }
+        if s.starts_with("file:")
+            || s.starts_with("\\\\")
+            || s.starts_with("~/")
+            || s.starts_with("~\\")
+            || (c.is_ascii_alphabetic()
+                && b.get(1) == Some(&b':')
+                && matches!(b.get(2), Some(b'/' | b'\\')))
+            || (c == '/'
+                && !url
+                && (s.starts_with("//")
+                    || (b.get(1).is_some_and(u8::is_ascii_alphabetic) && b.get(2) == Some(&b'/'))
+                    || [
+                        "/home",
+                        "/users",
+                        "/root",
+                        "/tmp",
+                        "/private/tmp",
+                        "/var/tmp",
+                        "/mnt",
+                        "/volumes",
+                        "/media",
+                        "/workspace",
+                        "/workspaces",
+                        "/opt",
+                        "/var/folders",
+                        "/cygdrive",
+                    ]
+                    .iter()
+                    .any(|root| {
+                        s.strip_prefix(root).is_some_and(|tail| {
+                            !tail.starts_with(|x: char| x.is_alphanumeric() || x == '-' || x == '_')
+                        })
+                    })))
+        {
+            return Some(LeakClass::LocalPath);
+        }
+        if [
+            "session_id",
+            "session-id",
+            "session_key",
+            "session-key",
+            "thread_id",
+            "thread-id",
+            "conversation_id",
+            "conversation-id",
+            "--session",
+            "papertiger_session",
+            "antigravity_session_id",
+            "agy_conversation_id",
+            "claude_session_id",
+            "codex_thread_id",
+            "codex_session_id",
+            "pi_session_id",
+            "opencode_session_id",
+            "cursor_session_id",
+            "gemini_session_id",
+        ]
+        .iter()
+        .any(|key| {
+            s.strip_prefix(key).is_some_and(|t| {
+                t.starts_with(|x: char| x.is_whitespace() || "=:".contains(x))
+                    && !t
+                        .trim_start_matches(|x: char| x.is_whitespace() || "=:".contains(x))
+                        .is_empty()
+            })
+        }) || [
+            "cli:",
+            "claude-code:",
+            "codex:",
+            "pi:",
+            "opencode:",
+            "cursor:",
+            "gemini-cli:",
+            "antigravity:",
+        ]
+        .iter()
+        .any(|key| {
+            s.strip_prefix(key)
+                .is_some_and(|t| t.starts_with(|x: char| !x.is_whitespace()))
+        }) {
+            return Some(LeakClass::SessionId);
+        }
+    }
+    None
 }
