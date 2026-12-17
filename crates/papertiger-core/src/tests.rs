@@ -122,8 +122,22 @@ fn three_way_reconciliation_merges_disjoint_and_surfaces_conflicts() {
     local_conflict.acceptance[0].text = "Closing restores focus to last active control.".into();
     let res2 = reconcile_three_way(&base, &local_conflict, &remote, "2026-12-12T20:00:00.000Z");
     assert_eq!(res2.conflicts.len(), 1);
-    assert_eq!(res2.conflicts[0].field, "acceptance");
+    assert_eq!(res2.conflicts[0].field, WorkField::Acceptance);
     assert!(res2.conflicts[0].invalidates_proofs);
+    assert_eq!(res2.merged, local_conflict);
+    let mut both = base.clone();
+    both.acceptance[0].checked = true;
+    both.title = "New".into();
+    assert_eq!(both.obligation_digest(), base.obligation_digest());
+    both.proof.push("report, trace".into());
+    let same = reconcile_three_way(&base, &both, &both, "");
+    assert!(
+        same.changed_locally
+            && same.changed_remotely
+            && same.conflicts.is_empty()
+            && !same.acceptance_changed
+    );
+    assert_ne!(base.obligation_digest(), both.obligation_digest());
 }
 
 #[test]

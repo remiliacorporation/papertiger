@@ -1133,3 +1133,124 @@ fn swoop_cache_reuses_only_exact_complete_pairs_and_refreshes_checks() {
     req.snapshot.as_mut().unwrap()["snapshots"][0]["files"][0]["filename"] = json!("edited");
     assert!(swoop(&gh, &req).is_err());
 }
+#[test]
+fn each_typed_resolution_converges_after_two_refreshes() {
+    use crate::sync::resolve_conflict;
+    use papertiger_core::{
+        AdmissionTarget, FieldValue, IssueAdmission, PublicEdit, Resolution, ResolveRequest,
+    };
+    let mut st = Store::open_in_memory().unwrap();
+    let s = sess("worker");
+    let repo = "org/demo";
+    let gh = MockGitHub::default();
+    let mut snap = snapshot(repo, 1, 1);
+    st.plan_add(
+        &s,
+        &NewPlan {
+            slug: "work".into(),
+            title: "Work".into(),
+            intent: String::new(),
+        },
+    )
+    .unwrap();
+    st.task_add(
+        &s,
+        &NewTask {
+            title: "Private".into(),
+            intent: String::new(),
+            kind: TaskKind::Feature,
+            plan: Some("work".into()),
+            parent_seq: None,
+            needs_seqs: vec![],
+            tags: vec![],
+            priority: Priority::Next,
+            request_id: None,
+        },
+    )
+    .unwrap();
+    st.edit_public(
+        &s,
+        1,
+        &PublicEdit {
+            title: Some(snap.title.clone()),
+            outcome: Some("Explain setup".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let publish = |snap: &RemoteIssueSnapshot| {
+        gh.state.lock().unwrap().issues.insert((1, 1), snap.clone());
+    };
+    publish(&snap);
+    let graph = observe_graph(&gh, std::slice::from_ref(&snap.key), ScanBudget::default()).unwrap();
+    let (observation, holds) = crate::intake::projection(&snap, &graph, 0).unwrap();
+    let mut input = IssueAdmission {
+        target: AdmissionTarget::Attach(1),
+        key: snap.key.clone(),
+        observation,
+        holds,
+        adopt_plain: true,
+        expected: String::new(),
+    };
+    input.expected = st.admission_digest(&input).unwrap();
+    st.admit_issue(&s, &input).unwrap();
+    st.edit_public(
+        &s,
+        1,
+        &PublicEdit {
+            title: Some("Local".into()),
+            outcome: Some("Local work".into()),
+            proof: Some(vec!["local proof".into()]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    snap.title = "Remote".into();
+    snap.body =
+        Some("## Outcome\n\nRemote work\n\n## Verification\n\n- Proof: remote proof\n".into());
+    publish(&snap);
+    sync_repository(&mut st, &s, &gh, repo).unwrap();
+    assert_eq!(st.list_work_conflicts(false).unwrap().len(), 3);
+    for (field, choice) in [
+        ("title", Resolution::KeepLocal),
+        ("outcome", Resolution::TakeRemote),
+        (
+            "proof",
+            Resolution::Merged(FieldValue::Proof(vec!["merged proof".into()])),
+        ),
+    ] {
+        let c = st
+            .list_work_conflicts(false)
+            .unwrap()
+            .into_iter()
+            .find(|c| c.field == field)
+            .unwrap();
+        let mut req = ResolveRequest {
+            id: c.conflict_id,
+            token: c.token.unwrap(),
+            choice: Resolution::Merged(FieldValue::Kind(TaskKind::Bug)),
+        };
+        assert!(resolve_conflict(&mut st, &s, &gh, &req).is_err());
+        req.choice = choice;
+        let result = resolve_conflict(&mut st, &s, &gh, &req).unwrap();
+        assert_eq!(result.resolution.is_some(), field == "outcome");
+        assert!(resolve_conflict(&mut st, &s, &gh, &req).is_err());
+    }
+    for _ in 0..2 {
+        sync_repository(&mut st, &s, &gh, repo).unwrap();
+        assert_eq!(st.list_work_conflicts(false).unwrap().len(), 2);
+    }
+    let d = st.public_draft(1).unwrap();
+    assert_eq!(d.title, "Local");
+    assert_eq!(d.contract.outcome, "Remote work");
+    assert_eq!(d.contract.proof, ["merged proof"]);
+    snap.title = d.title;
+    snap.body = Some(d.body);
+    publish(&snap);
+    for _ in 0..2 {
+        sync_repository(&mut st, &s, &gh, repo).unwrap();
+        assert!(st.list_work_conflicts(false).unwrap().is_empty());
+    }
+    assert_eq!(st.load_task(1).unwrap().title, "Private");
+    assert!(st.audit(true).unwrap().ok);
+}

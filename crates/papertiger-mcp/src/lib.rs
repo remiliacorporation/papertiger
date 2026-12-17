@@ -238,8 +238,8 @@ fn handle_tools_list() -> Value {
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "action": { "type": "string", "enum": ["sync", "conflicts","intake","swoop","public","share"], "default":"sync" },
-                        "id":{"type":"string"},"fields":{"type":"object"},"revoke":{"type":"boolean"},"rev":{"type":"string"},"dry_run":{"type":"boolean"},"repo": { "type": "string" }, "recover":{"type":"boolean"},
+                        "action": { "type": "string", "enum": ["sync", "conflicts","intake","swoop","public","share","resolve"], "default":"sync" },
+                        "id":{"type":"string"},"conflict_id":{"type":"string"},"resolution":{"type":"string"},"value":{"type":"object"},"fields":{"type":"object"},"revoke":{"type":"boolean"},"rev":{"type":"string"},"dry_run":{"type":"boolean"},"repo": { "type": "string" }, "recover":{"type":"boolean"},
                         "issue":{"type":"string"},"attach":{"type":"string"},"parent":{"type":"string"},
                         "create":{"type":"boolean"},"plan":{"type":"string"},"kind":{"type":"string"},
                         "scan":{"type":"boolean"},"state":{"type":"string","enum":["open","closed","all"]},
@@ -519,6 +519,9 @@ fn sync_command(args: &Value) -> PtResult<Command> {
         action: Action,
         repo: Option<String>,
         id: Option<String>,
+        conflict_id: Option<String>,
+        resolution: Option<String>,
+        value: Option<Value>,
         fields: Option<papertiger_core::PublicEdit>,
         revoke: Option<bool>,
         rev: Option<String>,
@@ -548,6 +551,7 @@ fn sync_command(args: &Value) -> PtResult<Command> {
         Swoop,
         Public,
         Share,
+        Resolve,
     }
     let bad = || PtError::invalid("invalid or unexpected pt_sync arguments");
     let map = args.as_object().ok_or_else(bad)?;
@@ -556,6 +560,23 @@ fn sync_command(args: &Value) -> PtResult<Command> {
     }
     let a: Args = serde_json::from_value(args.clone()).map_err(|_| bad())?;
     match a.action {
+        Action::Resolve
+            if map.keys().all(|k| {
+                matches!(
+                    k.as_str(),
+                    "action" | "conflict_id" | "resolution" | "rev" | "value"
+                )
+            }) =>
+        {
+            Ok(Command::ResolveConflict(Box::new(
+                papertiger_core::ResolveRequest::parse(
+                    a.conflict_id.ok_or_else(bad)?,
+                    a.rev.ok_or_else(bad)?,
+                    &a.resolution.ok_or_else(bad)?,
+                    a.value,
+                )?,
+            )))
+        }
         Action::Share
             if map.keys().all(|k| {
                 matches!(k.as_str(), "action" | "id" | "repo" | "dry_run" | "confirm")
@@ -625,7 +646,10 @@ fn sync_command(args: &Value) -> PtResult<Command> {
             Ok(Command::Swoop(Box::new(req)))
         }
         Action::Intake
-            if a.id.is_none()
+            if a.conflict_id.is_none()
+                && a.resolution.is_none()
+                && a.value.is_none()
+                && a.id.is_none()
                 && a.dry_run.is_none()
                 && a.rev.is_none()
                 && a.revoke.is_none()

@@ -1,4 +1,4 @@
-//! Portable multiplayer work algebra (`work.contract.v1`, `work.conflict.v1`),
+//! Portable multiplayer work algebra (`work.contract.v1`, `work.conflict.v2`),
 //! zero-lock-in GitHub Markdown rendering/parsing, and honest 3-way reconciliation.
 
 use serde::{Deserialize, Serialize};
@@ -9,9 +9,10 @@ use crate::model::TaskKind;
 use crate::privacy::require_leak_free;
 
 pub const WORK_CONTRACT_SCHEMA: &str = "work.contract.v1";
-pub const WORK_CONFLICT_SCHEMA: &str = "work.conflict.v1";
+pub const WORK_CONFLICT_SCHEMA: &str = "work.conflict.v2";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AcceptanceCriterion {
     pub text: String,
     #[serde(default)]
@@ -19,6 +20,7 @@ pub struct AcceptanceCriterion {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VerificationSpec {
     pub check: String,
 }
@@ -216,259 +218,244 @@ pub struct ObservedPr {
     pub author: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkField {
+    Title,
+    Kind,
+    Outcome,
+    Acceptance,
+    Scope,
+    Verification,
+    Proof,
+    Parent,
+    Needs,
+}
+impl WorkField {
+    pub const ALL: [Self; 9] = [
+        Self::Title,
+        Self::Kind,
+        Self::Outcome,
+        Self::Acceptance,
+        Self::Scope,
+        Self::Verification,
+        Self::Proof,
+        Self::Parent,
+        Self::Needs,
+    ];
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Title => "title",
+            Self::Kind => "kind",
+            Self::Outcome => "outcome",
+            Self::Acceptance => "acceptance",
+            Self::Scope => "scope",
+            Self::Verification => "verification",
+            Self::Proof => "proof",
+            Self::Parent => "parent",
+            Self::Needs => "needs",
+        }
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "field",
+    content = "value",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub enum FieldValue {
+    Title(String),
+    Kind(TaskKind),
+    Outcome(String),
+    Acceptance(Vec<AcceptanceCriterion>),
+    Scope(Vec<String>),
+    Verification(Vec<VerificationSpec>),
+    Proof(Vec<String>),
+    Parent(Option<String>),
+    Needs(Vec<String>),
+}
+impl FieldValue {
+    pub fn field(&self) -> WorkField {
+        match self {
+            Self::Title(_) => WorkField::Title,
+            Self::Kind(_) => WorkField::Kind,
+            Self::Outcome(_) => WorkField::Outcome,
+            Self::Acceptance(_) => WorkField::Acceptance,
+            Self::Scope(_) => WorkField::Scope,
+            Self::Verification(_) => WorkField::Verification,
+            Self::Proof(_) => WorkField::Proof,
+            Self::Parent(_) => WorkField::Parent,
+            Self::Needs(_) => WorkField::Needs,
+        }
+    }
+}
+impl WorkContract {
+    pub fn value(&self, f: WorkField) -> FieldValue {
+        match f {
+            WorkField::Title => FieldValue::Title(self.title.clone()),
+            WorkField::Kind => FieldValue::Kind(self.kind),
+            WorkField::Outcome => FieldValue::Outcome(self.outcome.clone()),
+            WorkField::Acceptance => FieldValue::Acceptance(self.acceptance.clone()),
+            WorkField::Scope => FieldValue::Scope(self.scope.clone()),
+            WorkField::Verification => FieldValue::Verification(self.verification.clone()),
+            WorkField::Proof => FieldValue::Proof(self.proof.clone()),
+            WorkField::Parent => FieldValue::Parent(self.parent_uid.clone()),
+            WorkField::Needs => FieldValue::Needs(self.needs_uids.clone()),
+        }
+    }
+    pub fn set_value(&mut self, v: FieldValue) -> PtResult<()> {
+        match v {
+            FieldValue::Title(v) => self.title = v,
+            FieldValue::Kind(v) => self.kind = v,
+            FieldValue::Outcome(v) => self.outcome = v,
+            FieldValue::Acceptance(v) => self.acceptance = v,
+            FieldValue::Scope(v) => self.scope = v,
+            FieldValue::Verification(v) => self.verification = v,
+            FieldValue::Proof(v) => self.proof = v,
+            FieldValue::Parent(v) => self.parent_uid = v,
+            FieldValue::Needs(v) => self.needs_uids = v,
+        }
+        self.needs_uids.sort();
+        self.needs_uids.dedup();
+        Ok(())
+    }
+    pub fn obligation_digest(&self) -> String {
+        let mut needs = self.needs_uids.clone();
+        needs.sort();
+        needs.dedup();
+        sha256_hex(
+            serde_json::json!([
+                self.kind,
+                self.outcome,
+                self.scope,
+                self.acceptance.iter().map(|a| &a.text).collect::<Vec<_>>(),
+                self.verification,
+                self.proof,
+                self.parent_uid,
+                needs
+            ])
+            .to_string()
+            .as_bytes(),
+        )
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FieldConflict {
+    pub field: WorkField,
+    pub base: FieldValue,
+    pub local: FieldValue,
+    pub remote: FieldValue,
+    pub invalidates_proofs: bool,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConflictKind {
+    Field(Box<FieldConflict>),
+    Structural(String),
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkConflict {
-    /// None only for legacy holds or pure merge results not yet bound by the store.
+    pub schema: String,
     pub binding_id: Option<i64>,
     pub conflict_id: String,
     pub work_uid: String,
     pub field: String,
-    pub base_value: String,
-    pub local_value: String,
-    pub remote_value: String,
+    pub kind: ConflictKind,
     pub invalidates_proofs: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub resolution: Option<String>,
+    pub status: String,
+    pub token: Option<String>,
     pub detected_at: String,
 }
-
+#[derive(Debug, Clone)]
+pub enum Resolution {
+    KeepLocal,
+    TakeRemote,
+    Merged(FieldValue),
+}
+#[derive(Debug, Clone)]
+pub struct ResolveRequest {
+    pub id: String,
+    pub token: String,
+    pub choice: Resolution,
+}
+impl ResolveRequest {
+    pub fn parse(
+        id: String,
+        token: String,
+        choice: &str,
+        value: Option<serde_json::Value>,
+    ) -> PtResult<Self> {
+        crate::validate_sha256(&token)?;
+        let choice = match (choice, value) {
+            ("keep_local", None) => Resolution::KeepLocal,
+            ("take_remote", None) => Resolution::TakeRemote,
+            ("merged", Some(v)) => Resolution::Merged(serde_json::from_value(v)?),
+            _ => {
+                return Err(crate::PtError::invalid(
+                    "merged alone requires a typed value",
+                ));
+            }
+        };
+        Ok(Self { id, token, choice })
+    }
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReconcileOutcome {
     pub merged: WorkContract,
-    pub conflicts: Vec<WorkConflict>,
+    pub conflicts: Vec<FieldConflict>,
     pub changed_remotely: bool,
     pub changed_locally: bool,
     pub acceptance_changed: bool,
+    pub needs_confirmation: Vec<WorkField>,
 }
-
-/// Honest 3-way reconciliation across (Base, Local, Remote).
-///
-/// Disjoint edits converge cleanly; concurrent edits to the same semantic field never silently
-/// overwrite either side — they materialize explicit `WorkConflict` objects.
 pub fn reconcile_three_way(
     base: &WorkContract,
     local: &WorkContract,
     remote: &WorkContract,
-    now_iso: &str,
+    _now_iso: &str,
 ) -> ReconcileOutcome {
-    let mut merged = base.clone();
-    let mut conflicts = Vec::new();
+    let mut merged = local.clone();
+    let mut conflicts = vec![];
     let mut changed_remotely = false;
     let mut changed_locally = false;
-    let mut acceptance_changed = false;
-
-    // 1. Title
-    match (local.title != base.title, remote.title != base.title) {
-        (false, false) => {}
-        (true, false) => {
-            merged.title = local.title.clone();
-            changed_locally = true;
+    let mut needs_confirmation = vec![];
+    for field in WorkField::ALL {
+        let b = base.value(field);
+        let l = local.value(field);
+        let r = remote.value(field);
+        changed_remotely |= r != b;
+        changed_locally |= l != b;
+        if l == r {
+            continue;
         }
-        (false, true) => {
-            merged.title = remote.title.clone();
-            changed_remotely = true;
-        }
-        (true, true) if local.title == remote.title => {
-            merged.title = local.title.clone();
-        }
-        (true, true) => {
-            merged.title = remote.title.clone();
-            changed_remotely = true;
-            conflicts.push(make_conflict(
-                &base.uid,
-                "title",
-                &base.title,
-                &local.title,
-                &remote.title,
-                false,
-                now_iso,
-            ));
+        if l == b {
+            merged
+                .set_value(r)
+                .expect("typed field assignment is infallible");
+        } else {
+            needs_confirmation.push(field);
+            if r != b {
+                conflicts.push(FieldConflict {
+                    field,
+                    base: b,
+                    local: l,
+                    remote: r,
+                    invalidates_proofs: field != WorkField::Title,
+                });
+            }
         }
     }
-
-    // 2. Outcome
-    match (
-        local.outcome != base.outcome,
-        remote.outcome != base.outcome,
-    ) {
-        (false, false) => {}
-        (true, false) => {
-            merged.outcome = local.outcome.clone();
-            changed_locally = true;
-        }
-        (false, true) => {
-            merged.outcome = remote.outcome.clone();
-            changed_remotely = true;
-        }
-        (true, true) if local.outcome == remote.outcome => {
-            merged.outcome = local.outcome.clone();
-        }
-        (true, true) => {
-            merged.outcome = remote.outcome.clone();
-            changed_remotely = true;
-            conflicts.push(make_conflict(
-                &base.uid,
-                "outcome",
-                &base.outcome,
-                &local.outcome,
-                &remote.outcome,
-                true,
-                now_iso,
-            ));
-        }
-    }
-
-    // 3. Acceptance criteria
-    match (
-        local.acceptance != base.acceptance,
-        remote.acceptance != base.acceptance,
-    ) {
-        (false, false) => {}
-        (true, false) => {
-            merged.acceptance = local.acceptance.clone();
-            changed_locally = true;
-            acceptance_changed = true;
-        }
-        (false, true) => {
-            merged.acceptance = remote.acceptance.clone();
-            changed_remotely = true;
-            acceptance_changed = true;
-        }
-        (true, true) if local.acceptance == remote.acceptance => {
-            merged.acceptance = local.acceptance.clone();
-            acceptance_changed = true;
-        }
-        (true, true) => {
-            merged.acceptance = remote.acceptance.clone();
-            changed_remotely = true;
-            acceptance_changed = true;
-            conflicts.push(make_conflict(
-                &base.uid,
-                "acceptance",
-                &format_acceptance(&base.acceptance),
-                &format_acceptance(&local.acceptance),
-                &format_acceptance(&remote.acceptance),
-                true,
-                now_iso,
-            ));
-        }
-    }
-
-    // 4. Scope
-    match (local.scope != base.scope, remote.scope != base.scope) {
-        (false, false) => {}
-        (true, false) => {
-            merged.scope = local.scope.clone();
-            changed_locally = true;
-        }
-        (false, true) => {
-            merged.scope = remote.scope.clone();
-            changed_remotely = true;
-        }
-        (true, true) if local.scope == remote.scope => {
-            merged.scope = local.scope.clone();
-        }
-        (true, true) => {
-            merged.scope = remote.scope.clone();
-            changed_remotely = true;
-            conflicts.push(make_conflict(
-                &base.uid,
-                "scope",
-                &base.scope.join(", "),
-                &local.scope.join(", "),
-                &remote.scope.join(", "),
-                false,
-                now_iso,
-            ));
-        }
-    }
-
-    // 5. Verification & Proof
-    match (
-        local.verification != base.verification,
-        remote.verification != base.verification,
-    ) {
-        (false, false) => {}
-        (true, false) => {
-            merged.verification = local.verification.clone();
-            changed_locally = true;
-            acceptance_changed = true;
-        }
-        (false, true) => {
-            merged.verification = remote.verification.clone();
-            changed_remotely = true;
-            acceptance_changed = true;
-        }
-        (true, true) if local.verification == remote.verification => {
-            merged.verification = local.verification.clone();
-            acceptance_changed = true;
-        }
-        (true, true) => {
-            merged.verification = remote.verification.clone();
-            changed_remotely = true;
-            acceptance_changed = true;
-            conflicts.push(make_conflict(
-                &base.uid,
-                "verification",
-                &format_verification(&base.verification),
-                &format_verification(&local.verification),
-                &format_verification(&remote.verification),
-                true,
-                now_iso,
-            ));
-        }
-    }
-
     ReconcileOutcome {
+        acceptance_changed: merged.obligation_digest() != local.obligation_digest(),
         merged,
         conflicts,
         changed_remotely,
         changed_locally,
-        acceptance_changed,
+        needs_confirmation,
     }
 }
-
-fn make_conflict(
-    work_uid: &str,
-    field: &str,
-    base: &str,
-    local: &str,
-    remote: &str,
-    invalidates_proofs: bool,
-    now_iso: &str,
-) -> WorkConflict {
-    let id_input = format!("{work_uid}\0{field}\0{base}\0{local}\0{remote}");
-    let digest = sha256_hex(id_input.as_bytes());
-    WorkConflict {
-        binding_id: None,
-        conflict_id: format!("c-{}", &digest[..12]),
-        work_uid: work_uid.to_owned(),
-        field: field.to_owned(),
-        base_value: base.to_owned(),
-        local_value: local.to_owned(),
-        remote_value: remote.to_owned(),
-        invalidates_proofs,
-        resolution: None,
-        detected_at: now_iso.to_owned(),
-    }
-}
-
-fn format_acceptance(items: &[AcceptanceCriterion]) -> String {
-    items
-        .iter()
-        .map(|a| format!("- [{}] {}", if a.checked { 'x' } else { ' ' }, a.text))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-fn format_verification(items: &[VerificationSpec]) -> String {
-    items
-        .iter()
-        .map(|v| format!("- {}", v.check))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 pub use crate::issue_body::{
     BodyAnalysis, BodyDialect, DoneCheck, ParsedGitHubIssue, parse_github_markdown,
     parse_issue_body, render_github_markdown,

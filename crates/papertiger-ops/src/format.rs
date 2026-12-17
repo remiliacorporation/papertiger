@@ -691,11 +691,11 @@ fn render_agent(outcome: &Outcome) -> String {
                 let _ = writeln!(out, "no conflicts");
             }
             for c in cs {
-                let res = c.resolution.as_deref().unwrap_or("open");
+                let res = c.status.as_str();
                 let _ = writeln!(
                     out,
-                    "{} [{res}] field={} invalidates_proofs={} local={:?} remote={:?}",
-                    c.conflict_id, c.field, c.invalidates_proofs, c.local_value, c.remote_value
+                    "{} [{res}] field={} invalidates_proofs={} values={:?} rev={:?}",
+                    c.conflict_id, c.field, c.invalidates_proofs, c.kind, c.token
                 );
             }
         }

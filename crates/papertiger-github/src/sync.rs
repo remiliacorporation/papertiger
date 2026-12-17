@@ -35,7 +35,7 @@ pub(crate) fn bound_key(b: &WorkBinding) -> PtResult<IssueKey> {
 }
 pub fn sync_repository(
     store: &mut Store,
-    _session: &SessionInfo,
+    session: &SessionInfo,
     gh: &dyn GitHubTransport,
     repository: &str,
 ) -> PtResult<SyncReport> {
@@ -46,7 +46,7 @@ pub fn sync_repository(
     };
     report
         .warnings
-        .push("Pull only: no publication, imports or automatic merges.".into());
+        .push("Pull only: no publication, imports or private task rewrites.".into());
     let legacy = store.legacy_hold_count()?;
     if legacy > 0 {
         report.warnings.push(format!(
@@ -62,6 +62,7 @@ pub fn sync_repository(
                 .push(format!("binding {} requires identity review", b.binding_id));
             continue;
         }
+        let stamp = store.reconciliation_stamp(&b)?;
         let key = bound_key(&b)?;
         let graph = match traverse(
             gh,
@@ -93,16 +94,48 @@ pub fn sync_repository(
                 graph.frontier.len()
             ));
         }
-        store.record_observation(
-            &b,
-            &obs,
-            &holds.iter().map(String::as_str).collect::<Vec<_>>(),
-        )?;
-        report.observations_updated += 1;
-        report.conflicts_detected += holds.len();
+        match store.apply_reconciliation(session, &b, &stamp, &obs, &holds) {
+            Ok(count) => {
+                report.conflicts_detected += count;
+                report.observations_updated += 1;
+            }
+            Err(e) => {
+                store.mark_observation_stale(&b)?;
+                failure = Some(e);
+            }
+        }
     }
     if let Some(err) = failure {
         return Err(err);
     }
     Ok(report)
+}
+pub fn resolve_conflict(
+    store: &mut Store,
+    s: &SessionInfo,
+    gh: &dyn GitHubTransport,
+    req: &papertiger_core::ResolveRequest,
+) -> PtResult<papertiger_core::WorkConflict> {
+    let id = store
+        .list_work_conflicts(false)?
+        .into_iter()
+        .find(|c| c.conflict_id == req.id && c.token.as_ref() == Some(&req.token))
+        .and_then(|c| c.binding_id)
+        .ok_or_else(|| PtError::stale("refresh conflict token"))?;
+    let b = store
+        .binding_by_id(id)?
+        .ok_or_else(|| PtError::conflict("binding missing"))?;
+    let key = bound_key(&b)?;
+    let mut cache = BTreeMap::new();
+    let graph = traverse(
+        gh,
+        std::slice::from_ref(&key),
+        ScanBudget::default(),
+        &mut cache,
+    )?;
+    let (obs, holds) = projection(&cache[&key.id], &graph, id)?;
+    if !holds.is_empty() {
+        return Err(PtError::conflict("repair graph before resolving"));
+    }
+    store.resolve_work_conflict(s, &b, &obs, req)
 }

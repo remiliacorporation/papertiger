@@ -261,10 +261,7 @@ pub enum Command {
     Conflicts {
         include_resolved: bool,
     },
-    ResolveConflict {
-        conflict_id: String,
-        resolution: String,
-    },
+    ResolveConflict(Box<papertiger_core::ResolveRequest>),
     PublicBrief {
         seq: i64,
         repo: Option<String>,
@@ -402,6 +399,12 @@ pub fn execute_github(
     gh: &dyn GitHubTransport,
 ) -> PtResult<Outcome> {
     match cmd {
+        Command::ResolveConflict(req) => {
+            let mut store = Store::open_read_write(ctx.resolve().db_path)?;
+            Ok(Outcome::Conflicts(vec![
+                papertiger_github::sync::resolve_conflict(&mut store, &ctx.session, gh, &req)?,
+            ]))
+        }
         Command::Share { seq, repo, confirm } => {
             let slug = resolve_github_repo(&ctx.cwd, repo.as_deref())?;
             if let Some(hash) = &confirm {
@@ -595,8 +598,8 @@ pub fn execute(ctx: &AppContext, cmd: Command) -> PtResult<Outcome> {
         } else {
             Store::open_read_only(&res.db_path)?.public_draft(seq)?
         }))),
-        Command::PublicBrief { .. } | Command::ResolveConflict { .. } => Err(PtError::invalid(
-            "public-brief and resolve are disabled pending explicit review safeguards; sync is pull-only",
+        Command::PublicBrief { .. } => Err(PtError::invalid(
+            "public-brief is disabled pending explicit review safeguards; sync is pull-only",
         )),
         Command::Audit { deep } => {
             let store = Store::open_read_only(&res.db_path)?;
@@ -1029,9 +1032,11 @@ pub fn execute(ctx: &AppContext, cmd: Command) -> PtResult<Outcome> {
                 },
             )?))
         }
-        Command::Share { .. } | Command::Sync { .. } | Command::Intake(_) | Command::Swoop(_) => {
-            execute_github(ctx, cmd, &GhCliTransport::<ProcessGh>::default())
-        }
+        Command::ResolveConflict(_)
+        | Command::Share { .. }
+        | Command::Sync { .. }
+        | Command::Intake(_)
+        | Command::Swoop(_) => execute_github(ctx, cmd, &GhCliTransport::<ProcessGh>::default()),
         Command::Import { path } => {
             let text = std::fs::read_to_string(&path)?;
             let data: serde_json::Value = serde_json::from_str(&text)?;

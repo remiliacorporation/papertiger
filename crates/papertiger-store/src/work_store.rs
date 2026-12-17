@@ -2,7 +2,9 @@
 //! conflicts and inert legacy outbox.
 
 use std::collections::BTreeSet;
+pub(crate) mod proof;
 pub(crate) mod publication;
+mod reconcile;
 
 use papertiger_core::{
     PtError, PtResult, SessionInfo, WorkBinding, WorkConflict, WorkContract, WorkObservation,
@@ -213,31 +215,7 @@ impl Store {
     }
 
     pub fn list_work_conflicts(&self, include_resolved: bool) -> PtResult<Vec<WorkConflict>> {
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT conflict_id,binding_id,work_uid,field,base_value,local_value,remote_value,
-                    invalidates_proofs,resolution,detected_at FROM visible_work_conflicts
-             WHERE ?1 OR resolution IS NULL ORDER BY detected_at DESC,conflict_id",
-            )
-            .map_err(map_sql_err)?;
-        stmt.query_map([include_resolved], |r| {
-            Ok(WorkConflict {
-                conflict_id: r.get(0)?,
-                binding_id: r.get(1)?,
-                work_uid: r.get(2)?,
-                field: r.get(3)?,
-                base_value: r.get(4)?,
-                local_value: r.get(5)?,
-                remote_value: r.get(6)?,
-                invalidates_proofs: r.get(7)?,
-                resolution: r.get(8)?,
-                detected_at: r.get(9)?,
-            })
-        })
-        .map_err(map_sql_err)?
-        .collect::<rusqlite::Result<_>>()
-        .map_err(map_sql_err)
+        reconcile::conflicts(&self.conn, include_resolved)
     }
 
     pub fn legacy_hold_count(&self) -> PtResult<i64> {
@@ -427,8 +405,9 @@ fn check_binding(tx: &Connection, b: &WorkBinding) -> PtResult<()> {
     }
     Ok(())
 }
-fn refresh_work(conn: &Connection, uid: &str) -> PtResult<()> {
+pub(crate) fn refresh_work(conn: &Connection, uid: &str) -> PtResult<()> {
     let count=conn.execute("UPDATE work_items SET hold_count=
+        (SELECT count(*) FROM gates g JOIN tasks t USING(task_id) WHERE g.gate_id=work_items.proof_gate_id AND g.status!='resolved' AND t.status NOT IN ('proposed','in_progress'))+
         (SELECT count(*) FROM work_legacy WHERE work_uid=?1 AND reviewed_at IS NULL)+
         (SELECT count(*) FROM sync_outbox WHERE work_uid=?1 AND state IN ('uncertain','received','sending'))+
         (SELECT count(*) FROM work_conflicts WHERE work_uid=?1 AND resolution IS NULL AND invalidates_proofs=1)+
@@ -565,6 +544,7 @@ fn observe_in(
     if obs.binding_id != b.binding_id || obs.source != b.backend {
         return Err(PtError::invalid("wrong observation target"));
     }
+    let changed=!tx.query_row("SELECT EXISTS(SELECT 1 FROM work_observations WHERE binding_id=?1 AND remote_digest=?2 AND last_error IS NULL AND updated_remote_at IS ?3 AND linked_prs_json=?4)",params![b.binding_id,obs.remote_digest,obs.updated_remote_at,serde_json::to_string(&obs.linked_prs)?],|r|r.get::<_,bool>(0)).map_err(map_sql_err)?;
     let reviews = obs
         .linked_prs
         .iter()
@@ -616,11 +596,13 @@ fn observe_in(
                 ON CONFLICT(binding_id,field) WHERE resolution IS NULL DO UPDATE SET remote_value=excluded.remote_value,fingerprint=excluded.fingerprint,detected_at=excluded.detected_at WHERE fingerprint<>excluded.fingerprint",
                 params![new_uuid_v7(),b.binding_id,b.work_uid,field,serde_json::json!({"structural":field,"digest":obs.remote_digest}).to_string(),obs.observed_at,b.generation,obs.remote_digest]).map_err(map_sql_err)?;
     }
-    tx.execute(
-        "UPDATE work_bindings SET generation=generation+1 WHERE binding_id=?1",
-        [b.binding_id],
-    )
-    .map_err(map_sql_err)?;
+    if changed {
+        tx.execute(
+            "UPDATE work_bindings SET generation=generation+1 WHERE binding_id=?1",
+            [b.binding_id],
+        )
+        .map_err(map_sql_err)?;
+    }
     refresh_work(tx, &b.work_uid)?;
     Ok(())
 }

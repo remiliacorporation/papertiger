@@ -1136,6 +1136,7 @@ impl Store {
         }
 
         require_no_work_holds(&tx, cur.task_id)?;
+        crate::work_store::proof::require_current(&tx, cur.task_id)?;
         // Check open children, unsettled deps, and open gates
         if open_children > 0 {
             return Err(PtError::open_obligation(format!(
@@ -1425,6 +1426,17 @@ impl Store {
         let rev = bump_revision(&tx, cur.task_id)?;
         let affected = neighborhood_for_status_change(&tx, cur.task_id, cur.parent_id)?;
         refresh_tasks_and_plans(&tx, &affected, &[cur.plan_id], &[])?;
+        if let Some(uid) = tx
+            .query_row(
+                "SELECT work_uid FROM task_work_bindings WHERE task_id=?1",
+                [cur.task_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(map_sql_err)?
+        {
+            crate::work_store::refresh_work(&tx, &uid)?;
+        }
         tx.commit().map_err(map_sql_err)?;
 
         Ok(MutationReceipt {
@@ -1534,6 +1546,17 @@ impl Store {
         let rev = bump_revision(&tx, cur.task_id)?;
         let affected = neighborhood_for_status_change(&tx, cur.task_id, cur.parent_id)?;
         refresh_tasks_and_plans(&tx, &affected, &[cur.plan_id], &[])?;
+        if let Some(uid) = tx
+            .query_row(
+                "SELECT work_uid FROM task_work_bindings WHERE task_id=?1",
+                [cur.task_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(map_sql_err)?
+        {
+            crate::work_store::refresh_work(&tx, &uid)?;
+        }
         tx.commit().map_err(map_sql_err)?;
 
         Ok(MutationReceipt {
@@ -1619,6 +1642,17 @@ impl Store {
         let rev = bump_revision(&tx, cur.task_id)?;
         let affected = neighborhood_for_status_change(&tx, cur.task_id, cur.parent_id)?;
         refresh_tasks_and_plans(&tx, &affected, &[cur.plan_id], &[])?;
+        if let Some(uid) = tx
+            .query_row(
+                "SELECT work_uid FROM task_work_bindings WHERE task_id=?1",
+                [cur.task_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(map_sql_err)?
+        {
+            crate::work_store::refresh_work(&tx, &uid)?;
+        }
         tx.commit().map_err(map_sql_err)?;
 
         Ok(MutationReceipt {
@@ -2067,6 +2101,9 @@ impl Store {
     ) -> PtResult<MutationReceipt> {
         self.ensure_writable()?;
         let clean_name = validate_tag(name)?;
+        if clean_name == crate::work_store::proof::MANAGED {
+            return Err(PtError::invalid("reserved managed review gate"));
+        }
         let clean_req = requirement.trim();
         if clean_req.is_empty() {
             return Err(PtError::invalid("gate requirement must not be empty"));
@@ -2193,6 +2230,27 @@ impl Store {
         upsert_session(&tx, session, &now)?;
         let cur = load_task_core(&tx, input.seq)?;
 
+        if clean_name == crate::work_store::proof::MANAGED
+            && (cur.status.is_terminal()
+                || subject_commit.is_none()
+                || input.outcome != EvidenceOutcome::Pass
+                || !matches!(
+                    input.authority,
+                    EvidenceAuthority::AgentReport | EvidenceAuthority::HumanAttestation
+                )
+                || !matches!(
+                    scheme.as_str(),
+                    "note" | "file" | "commit" | "https" | "pr" | "receipt"
+                )
+                || !locator
+                    .split_once(':')
+                    .is_some_and(|(_, v)| !v.trim().is_empty())
+                || locator.chars().any(char::is_control))
+        {
+            return Err(PtError::invalid(
+                "managed review needs open work, local passing evidence, valid locator and pinned subject",
+            ));
+        }
         let changed = tx
             .execute(
                 "UPDATE gates SET status='resolved', evidence_locator=?1, evidence_sha256=?2, note=?3, resolved_at=?4
@@ -2224,8 +2282,8 @@ impl Store {
         tx.execute(
             "INSERT INTO evidence_receipts (
                 receipt_id, task_id, gate_name, scheme, locator, digest,
-                subject_commit, declared_scope_json, outcome, authority, recorded_at
-             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                subject_commit, declared_scope_json, outcome, authority, recorded_at,work_proof_epoch,work_proof_digest
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,(SELECT proof_epoch FROM work_items JOIN task_work_bindings USING(work_uid) WHERE task_id=?2),(SELECT proof_digest FROM work_items JOIN task_work_bindings USING(work_uid) WHERE task_id=?2))",
             params![
                 receipt_id,
                 cur.task_id,
@@ -2242,6 +2300,11 @@ impl Store {
         )
         .map_err(map_sql_err)?;
 
+        tx.execute(
+            "UPDATE gates SET resolution_receipt_id=?1 WHERE task_id=?2 AND name=?3",
+            params![receipt_id, cur.task_id, clean_name],
+        )
+        .map_err(map_sql_err)?;
         let payload = serde_json::json!({
             "status": "resolved",
             "evidence_locator": locator,
@@ -2292,6 +2355,9 @@ impl Store {
     ) -> PtResult<MutationReceipt> {
         self.ensure_writable()?;
         let clean_name = validate_tag(name)?;
+        if clean_name == crate::work_store::proof::MANAGED {
+            return Err(PtError::invalid("reserved managed review gate"));
+        }
         let clean_why = why.trim();
         if clean_why.is_empty() {
             return Err(PtError::invalid(
@@ -2377,7 +2443,7 @@ impl Store {
 
         let changed = tx
             .execute(
-                "UPDATE gates SET status='open', resolved_at=NULL WHERE task_id=?1 AND name=?2",
+                "UPDATE gates SET status='open', resolution_receipt_id=NULL,evidence_locator=NULL,evidence_sha256=NULL,resolved_at=NULL WHERE task_id=?1 AND name=?2",
                 params![cur.task_id, clean_name],
             )
             .map_err(map_sql_err)?;
@@ -2406,6 +2472,17 @@ impl Store {
             affected.insert(d);
         }
         refresh_tasks_and_plans(&tx, &affected, &[cur.plan_id], &[])?;
+        if let Some(uid) = tx
+            .query_row(
+                "SELECT work_uid FROM task_work_bindings WHERE task_id=?1",
+                [cur.task_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(map_sql_err)?
+        {
+            crate::work_store::refresh_work(&tx, &uid)?;
+        }
         tx.commit().map_err(map_sql_err)?;
         Ok(MutationReceipt {
             event_id,
@@ -2428,6 +2505,9 @@ impl Store {
     ) -> PtResult<MutationReceipt> {
         self.ensure_writable()?;
         let clean_name = validate_tag(name)?;
+        if clean_name == crate::work_store::proof::MANAGED {
+            return Err(PtError::invalid("reserved managed review gate"));
+        }
         let now = now_rfc3339();
         let tx = self
             .conn
@@ -2762,8 +2842,8 @@ impl Store {
         tx.execute(
             "INSERT INTO evidence_receipts (
                 receipt_id, task_id, gate_name, scheme, locator, digest,
-                subject_commit, declared_scope_json, outcome, authority, metadata_json, recorded_at
-             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+                subject_commit, declared_scope_json, outcome, authority, metadata_json, recorded_at,work_proof_epoch,work_proof_digest
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,(SELECT proof_epoch FROM work_items JOIN task_work_bindings USING(work_uid) WHERE task_id=?2),(SELECT proof_digest FROM work_items JOIN task_work_bindings USING(work_uid) WHERE task_id=?2))",
             params![
                 receipt_id,
                 cur.task_id,

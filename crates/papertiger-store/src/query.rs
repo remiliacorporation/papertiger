@@ -334,7 +334,7 @@ impl Store {
             mine,
             ready,
             conflicts: conflicts.max(0) as usize,
-            stale_evidence: 0,
+            stale_evidence: self.conn.query_row("SELECT count(*) FROM gates g JOIN work_items w ON w.proof_gate_id=g.gate_id WHERE g.status='open' AND w.proof_epoch>1",[],|r|r.get::<_,i64>(0)).map_err(map_sql_err)? as usize,
         })
     }
 
@@ -1587,16 +1587,14 @@ impl Store {
         let head_oid = git.current_head();
         let mut diff_cache = HashMap::<String, Option<Vec<String>>>::new();
 
-        let sql = "SELECT t.task_id, t.kind, t.seq, g.name, g.evidence_locator, g.evidence_sha256,
-                          er.subject_commit, er.declared_scope_json, er.outcome, er.authority
-                   FROM gates g
-                   JOIN tasks t ON t.task_id = g.task_id
-                   LEFT JOIN evidence_receipts er ON er.receipt_id = (
-                       SELECT r2.receipt_id FROM evidence_receipts r2
-                       WHERE r2.task_id = g.task_id AND r2.gate_name = g.name
-                       ORDER BY r2.recorded_at DESC LIMIT 1
-                   )
-                   WHERE g.status = 'resolved' AND g.evidence_locator IS NOT NULL
+        let sql = "SELECT t.task_id, t.kind, t.seq, g.name, coalesce(g.evidence_locator,er.locator),coalesce(g.evidence_sha256,er.digest),
+                          er.subject_commit, er.declared_scope_json, er.outcome, er.authority,
+                          w.work_uid IS NOT NULL AND (g.status!='resolved' OR er.work_proof_epoch IS NULL OR er.work_proof_epoch IS NOT w.proof_epoch OR er.work_proof_digest IS NOT w.proof_digest)
+                   FROM gates g JOIN tasks t USING(task_id)
+                   LEFT JOIN task_work_bindings tw USING(task_id) LEFT JOIN work_items w USING(work_uid)
+                   LEFT JOIN evidence_receipts er ON er.receipt_id=coalesce(g.resolution_receipt_id,(
+                       SELECT r2.receipt_id FROM evidence_receipts r2 WHERE r2.task_id=g.task_id AND r2.gate_name=g.name AND (w.work_uid IS NULL OR (w.proof_gate_id=g.gate_id AND g.status='open' AND r2.outcome='pass')) ORDER BY r2.recorded_at DESC,r2.rowid DESC LIMIT 1))
+                   WHERE ((g.status='resolved' AND g.evidence_locator IS NOT NULL) OR (g.status='open' AND w.proof_gate_id=g.gate_id AND er.receipt_id IS NOT NULL))
                      AND (?1 IS NULL OR t.seq = ?1)
                    ORDER BY t.seq ASC, g.gate_id ASC";
         let mut stmt = self.conn.prepare(sql).map_err(map_sql_err)?;
@@ -1717,6 +1715,7 @@ impl Store {
                 .unwrap_or_default();
             let mut changed_paths = Vec::new();
             let applicability = match (&subject_commit, &head_oid) {
+                _ if r.get::<_, bool>(10).map_err(map_sql_err)? => EvidenceApplicability::Stale,
                 (Some(subj), Some(head)) if subj.eq_ignore_ascii_case(head) => {
                     EvidenceApplicability::Current
                 }

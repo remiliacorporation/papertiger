@@ -1497,6 +1497,20 @@ fn parse_public(cur: &mut Cursor<'_>) -> PtResult<CliAction> {
         }
         let val = required_value(f, v, cur)?.to_owned();
         match f {
+            "--parent" if e.parent.is_none() && !e.clear_parent => {
+                e.parent = Some(parse_task_selector(&val)?)
+            }
+            "--needs" if !cleared.contains("needs") => e
+                .needs
+                .get_or_insert_default()
+                .push(parse_task_selector(&val)?),
+            "--clear" if val == "parent" && e.parent.is_none() && !e.clear_parent => {
+                e.clear_parent = true
+            }
+            "--clear" if val == "needs" && e.needs.is_none() => {
+                e.needs = Some(vec![]);
+                cleared.insert("needs");
+            }
             "--rev" if e.rev.is_none() => e.rev = Some(val),
             "--file" if file.is_none() => file = Some(val),
             "--title" if e.title.is_none() => e.title = Some(val),
@@ -1632,10 +1646,26 @@ fn parse_resolve(cur: &mut Cursor<'_>) -> PtResult<CliAction> {
         .next()
         .ok_or_else(|| PtError::invalid("resolve requires <keep_local|take_remote|merged>"))?
         .to_owned();
-    Ok(CliAction::Ops(Command::ResolveConflict {
-        conflict_id,
-        resolution,
-    }))
+    let mut rev = None;
+    let mut value = None;
+    while let Some(tok) = cur.next() {
+        let (f, v) = split_flag(tok);
+        match f {
+            "--rev" if rev.is_none() => rev = Some(required_value(f, v, cur)?.into()),
+            "--value-json" if value.is_none() => {
+                value = Some(serde_json::from_str(required_value(f, v, cur)?)?)
+            }
+            _ => return Err(PtError::invalid("unexpected resolve argument")),
+        }
+    }
+    Ok(CliAction::Ops(Command::ResolveConflict(Box::new(
+        papertiger_core::ResolveRequest::parse(
+            conflict_id,
+            rev.ok_or_else(|| PtError::invalid("resolve requires --rev TOKEN"))?,
+            &resolution,
+            value,
+        )?,
+    ))))
 }
 
 fn parse_public_brief(cur: &mut Cursor<'_>) -> PtResult<CliAction> {

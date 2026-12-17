@@ -10,6 +10,10 @@ pub struct PublicEdit {
     pub scope: Option<Vec<String>>,
     pub verification: Option<Vec<String>>,
     pub proof: Option<Vec<String>>,
+    pub parent: Option<i64>,
+    pub needs: Option<Vec<i64>>,
+    #[serde(default)]
+    pub clear_parent: bool,
     pub rev: Option<String>,
     #[serde(default)]
     pub revoke: bool,

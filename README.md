@@ -60,7 +60,9 @@ A refresh retains the observed title, nullable body, remote timestamp and digest
 
 Author each included task with `public <id> --title TEXT --outcome TEXT` or a strict JSON `--file`. Lists replace prior values. Review the exact destination, visibility, issue bytes and native edges with `share <id> --repo OWNER/REPO`; repeat with `--confirm PLAN_SHA256` to queue locally. `public <id> --revoke` cancels unsent work, not remote history. Review prose yourself: pattern checks cannot recognize all private content.
 
-Refresh never drains queued work, changes task prose, imports children or updates GitHub. `public` curates local fields. `share` previews via GET; confirmation queues only. Delivery, resolution and public briefs are disabled. Keep manual changes on GitHub; a read followed by a write cannot guarantee that nobody else edited the issue in between.
+Use `conflicts` to inspect typed values, then `resolve <conflict-id> take_remote --rev TOKEN`, `keep_local` or `merged --value-json JSON` with a tagged field and value. Structural holds require observation or repair. `public-obligations` is a managed review gate: supply passing local evidence at a pinned commit. A checkbox or an issue edit is not evidence.
+
+Refresh never drains queued work, changes task prose, imports children or updates GitHub. `public` curates local fields. `share` previews via GET; confirmation queues only. Reviewed plain issues reconcile into public fields only. `resolve` checks a fresh remote revision; differing choices await manual readback. Changed obligations require fresh local proof. Delivery and public briefs are disabled. Keep manual changes on GitHub; a read followed by a write cannot guarantee that nobody else edited the issue in between.
 
 ## Installation & Agent Harnesses
 

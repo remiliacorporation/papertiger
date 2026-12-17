@@ -25,9 +25,10 @@ pub use time::{
 };
 pub use tokenizer::{QueryClass, classify_query, levenshtein_bounded, tokenize_engineering};
 pub use work::{
-    AcceptanceCriterion, BodyMode, IdentityState, ParsedGitHubIssue, ReconcileOutcome,
-    VerificationSpec, WorkBinding, WorkConflict, WorkContract, WorkObservation, WorkRevision,
-    parse_github_markdown, reconcile_three_way, render_github_markdown, render_public_brief,
+    AcceptanceCriterion, BodyMode, ConflictKind, FieldConflict, FieldValue, IdentityState,
+    ParsedGitHubIssue, ReconcileOutcome, Resolution, ResolveRequest, VerificationSpec, WorkBinding,
+    WorkConflict, WorkContract, WorkField, WorkObservation, WorkRevision, parse_github_markdown,
+    reconcile_three_way, render_github_markdown, render_public_brief,
 };
 mod publication;
 pub use publication::*;

@@ -70,6 +70,7 @@ pub(super) fn require_publishable(db: &Connection, seq: i64, dest: &str) -> PtRe
     let d = load(db, seq)?
         .ok_or_else(|| PtError::conflict("author public fields for every included task first"))?;
     if d.state!="curated" || d.contract.kind!=t.kind || d.contract.revision_digest()!=d.revision || db.query_row("SELECT EXISTS(SELECT 1 FROM work_conflicts WHERE work_uid=?1 AND status='open') OR EXISTS(SELECT 1 FROM work_legacy WHERE work_uid=?1 AND reviewed_at IS NULL) OR EXISTS(SELECT 1 FROM work_bindings b LEFT JOIN work_observations o USING(binding_id) WHERE work_uid=?1 AND (identity_state IN ('legacy','ambiguous') OR (identity_state='confirmed' AND (base_revision IS NULL OR last_error IS NOT NULL OR o.binding_id IS NULL)))) OR EXISTS(SELECT 1 FROM sync_outbox WHERE work_uid=?1 AND state IN ('sending','received','uncertain'))",[&d.contract.uid],|r|r.get::<_,bool>(0)).map_err(map_sql_err)? {return Err(PtError::conflict("public review or binding repair required"));}
+    if db.query_row("SELECT EXISTS(SELECT 1 FROM work_revisions WHERE work_uid=?1 AND revision_digest=?2 AND source='github_review') AND NOT EXISTS(SELECT 1 FROM work_bindings WHERE work_uid=?1 AND repository=?3 AND body_mode='owned_plain')",params![d.contract.uid,d.revision,dest],|r|r.get::<_,bool>(0)).map_err(map_sql_err)?{return Err(PtError::conflict("review remote changes locally before sharing to another repository"));}
     display(db, d)
 }
 pub(super) fn save_contract(
@@ -184,10 +185,38 @@ impl Store {
                     })
                     .collect();
             }
+            let endpoint = |n: i64| -> PtResult<String> {
+                policy(&db, load_task_core(&db, n)?.task_id)?;
+                Ok(load(&db, n)?
+                    .filter(|d| d.state == "curated")
+                    .ok_or_else(|| PtError::conflict("curated endpoint required"))?
+                    .contract
+                    .uid)
+            };
+            if edit.clear_parent && edit.parent.is_some() {
+                return Err(PtError::invalid("cannot set and clear parent"));
+            }
+            if edit.clear_parent {
+                c.parent_uid = None;
+            }
+            if let Some(n) = edit.parent {
+                c.parent_uid = Some(endpoint(n)?);
+            }
+            if let Some(needs) = &edit.needs {
+                c.needs_uids = needs
+                    .iter()
+                    .copied()
+                    .map(endpoint)
+                    .collect::<PtResult<_>>()?;
+                c.needs_uids.sort();
+                c.needs_uids.dedup();
+            }
+            super::reconcile::validate_graph(&db, &c)?;
             guard_bytes(&db, &c.title)?;
             guard_bytes(&db, &render_github_markdown(&c)?)?;
             save_contract(&db, &c, "local", &now)?;
             db.execute("INSERT INTO task_work_bindings(task_id,work_uid,bound_at) VALUES(?1,?2,?3) ON CONFLICT(task_id) DO NOTHING",params![t.task_id,c.uid,now]).map_err(map_sql_err)?;
+            super::proof::invalidate_obligations(&db, &c)?;
         }
         let draft = display(
             &db,
@@ -221,6 +250,8 @@ pub(super) struct Slot {
     pub revision: String,
     pub binding: Option<WorkBinding>,
     pub structural: i64,
+    pub parent: Option<String>,
+    pub needs: Vec<String>,
 }
 #[derive(Serialize, Deserialize, Debug)]
 pub(super) struct Plan {
@@ -317,14 +348,33 @@ fn compile_plan(db: &Connection, root: i64, dest: &Destination) -> PtResult<Plan
             revision: draft.revision,
             binding,
             structural,
+            parent: draft.contract.parent_uid,
+            needs: draft.contract.needs_uids,
         });
         tasks.push(task);
     }
+    let by_uid = p
+        .slots
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.uid.clone(), i + 1))
+        .collect::<BTreeMap<_, _>>();
+    let missing =
+        || PtError::conflict("required endpoint outside approved subtree; select a common root");
     for t in tasks {
         let issue = ids[&t.task_id];
-        if let Some(parent) = t.parent_id.and_then(|id| ids.get(&id)) {
+        let mut c = load(db, t.seq)?.ok_or_else(missing)?.contract;
+        let initial = p.slots[issue - 1].binding.is_none();
+        if initial
+            && c.parent_uid.is_none()
+            && let Some(n) = t.parent_id.and_then(|id| ids.get(&id))
+        {
+            c.parent_uid = Some(p.slots[n - 1].uid.clone());
+        }
+        if let Some(uid) = &c.parent_uid {
+            let parent = *by_uid.get(uid).ok_or_else(missing)?;
             p.actions.push(PlannedOp::LinkSubIssue {
-                parent: *parent,
+                parent,
                 child: issue,
             });
         }
@@ -333,13 +383,28 @@ fn compile_plan(db: &Connection, root: i64, dest: &Destination) -> PtResult<Plan
             "SELECT depends_on FROM deps WHERE task_id=?1 ORDER BY depends_on",
             t.task_id,
         )? {
-            let blocker = *ids.get(&id).ok_or_else(|| {
-                PtError::conflict(
-                    "required dependency outside approved subtree; select a common root",
-                )
-            })?;
+            let blocker = *ids.get(&id).ok_or_else(missing)?;
+            let uid = &p.slots[blocker - 1].uid;
+            if !c.needs_uids.contains(uid) {
+                if initial {
+                    c.needs_uids.push(uid.clone());
+                } else {
+                    return Err(PtError::conflict(
+                        "review public needs against local dependencies",
+                    ));
+                }
+            }
+        }
+        c.needs_uids.sort();
+        for uid in &c.needs_uids {
+            let blocker = *by_uid.get(uid).ok_or_else(missing)?;
             p.actions.push(PlannedOp::AddBlockedBy { issue, blocker });
         }
+        super::reconcile::validate_graph(db, &c)?;
+        let slot = &mut p.slots[issue - 1];
+        slot.revision = c.revision_digest();
+        slot.needs = c.needs_uids;
+        slot.parent = c.parent_uid;
     }
     Ok(p)
 }
@@ -373,6 +438,19 @@ impl Store {
         if db.query_row("SELECT EXISTS(SELECT 1 FROM sync_outbox WHERE plan_digest=?1 AND state IN ('pending','blocked','deferred'))",[&hash],|r|r.get::<_,bool>(0)).map_err(map_sql_err)?{return Ok(p.report(hash,true));}
         let mut ids = vec![0];
         for slot in &p.slots {
+            let mut c = load(&db, slot.seq)?
+                .ok_or_else(|| PtError::conflict("missing public draft"))?
+                .contract;
+            if c.revision_digest() != slot.revision {
+                c.parent_uid = slot.parent.clone();
+                c.needs_uids = slot.needs.clone();
+                super::reconcile::validate_graph(&db, &c)?;
+                save_contract(&db, &c, "reviewed_edges", &now)?;
+                super::proof::invalidate_obligations(&db, &c)?;
+                crate::mutate::bump_revision(&db, load_task_core(&db, slot.seq)?.task_id)?;
+                refresh_work(&db, &c.uid)?;
+            }
+
             db.execute("INSERT INTO work_bindings(work_uid,backend,repository,repository_id,identity_state,updated_at) VALUES(?1,'github',?2,?3,'pending',?4) ON CONFLICT(work_uid,backend,repository) WHERE identity_state!='ambiguous' DO NOTHING",params![slot.uid,dest.repo.full_name,dest.repo.id,now]).map_err(map_sql_err)?;
             let id=db.query_row("SELECT binding_id FROM work_bindings WHERE work_uid=?1 AND repository=?2 AND repository_id=?3",params![slot.uid,dest.repo.full_name,dest.repo.id],|r|r.get::<_,i64>(0)).map_err(map_sql_err)?;
             ids.push(id);

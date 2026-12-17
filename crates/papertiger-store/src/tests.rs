@@ -1118,6 +1118,23 @@ fn inbox_filters_closed_merged_draft_unknown_before_limit_and_preserves_commit_r
     store
         .task_start(&test_session("fixture"), 1, None, false)
         .unwrap();
+    store
+        .gate_resolve(
+            &test_session("fixture"),
+            &ResolveGate {
+                seq: 1,
+                name: "public-obligations".into(),
+                evidence_locator: "note:checked".into(),
+                evidence_sha256: None,
+                note: None,
+                subject_commit: Some("a".repeat(40)),
+                declared_scope: vec![],
+                outcome: EvidenceOutcome::Pass,
+                authority: EvidenceAuthority::HumanAttestation,
+            },
+            None,
+        )
+        .unwrap();
     store.conn().execute_batch("INSERT INTO commit_associations(task_id,repository,commit_oid,recorded_at) VALUES(1,'repo','oid','now')").unwrap();
     let id = bind(&mut store, &uid, "org/one", 1, 99, "node").unwrap();
     let mut b = store.binding_by_id(id).unwrap().unwrap();
@@ -1332,4 +1349,60 @@ fn approval_rolls_back_last_insert_and_rejects_stale_preview() {
     .unwrap();
     assert!(st.preview_publication(1, &dest).is_err());
     assert_eq!(counts(&st, "quarantined"), 2);
+}
+#[test]
+fn proof_change_after_green_stales_receipt_until_fresh_pass() {
+    let mut st = Store::open_in_memory().unwrap();
+    work_fixture(&mut st);
+    let s = test_session("fixture");
+    let name = "public-obligations";
+    let mut input = ResolveGate {
+        seq: 1,
+        name: name.into(),
+        evidence_locator: "note:checked".into(),
+        evidence_sha256: None,
+        note: None,
+        subject_commit: Some("a".repeat(40)),
+        declared_scope: vec![],
+        outcome: EvidenceOutcome::Fail,
+        authority: EvidenceAuthority::HumanAttestation,
+    };
+    assert!(st.gate_resolve(&s, &input, None).is_err());
+    assert!(st.gate_waive(&s, 1, name, "skip").is_err());
+    assert!(st.gate_remove(&s, 1, name, None).is_err());
+    let git = MockGit {
+        head: "a".repeat(40),
+        existing_commits: vec![],
+        changed_paths: vec![],
+    };
+    input.outcome = EvidenceOutcome::Pass;
+    st.gate_resolve(&s, &input, None).unwrap();
+    let verify = |st: &Store| st.evidence_verify(Some(1), None, &git).unwrap()[0].applicability;
+    assert_eq!(verify(&st), EvidenceApplicability::Current);
+    st.edit_public(
+        &s,
+        1,
+        &papertiger_core::PublicEdit {
+            title: Some("Better title".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(verify(&st), EvidenceApplicability::Current);
+    for proof in [vec!["check fixtures".into()], vec![]] {
+        st.edit_public(
+            &s,
+            1,
+            &papertiger_core::PublicEdit {
+                proof: Some(proof),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(verify(&st), EvidenceApplicability::Stale);
+        assert!(crate::work_store::proof::require_current(st.conn(), 1).is_err());
+    }
+    st.gate_resolve(&s, &input, None).unwrap();
+    assert_eq!(verify(&st), EvidenceApplicability::Current);
+    crate::work_store::proof::require_current(st.conn(), 1).unwrap();
 }
