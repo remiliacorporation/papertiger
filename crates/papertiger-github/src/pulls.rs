@@ -111,6 +111,16 @@ pub struct CheckReport {
     pub gaps: Vec<String>,
 }
 
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct QueuedRun {
+    pub id: i64,
+    pub name: String,
+    pub run_number: i64,
+    pub branch: Option<String>,
+    pub created_at: String,
+    pub url: Option<String>,
+}
+
 pub trait PullReads {
     fn request_count(&self) -> usize;
     fn list_pulls(&self, repo: &str, state: &str) -> PtResult<Vec<PullSummary>>;
@@ -119,6 +129,9 @@ pub trait PullReads {
     fn reviews(&self, repo: &str, number: i64) -> PtResult<Vec<Review>>;
     fn checks(&self, repo: &str, oid: &str) -> PtResult<CheckEvidence>;
     fn requirements(&self, repo: &str, branch: &str) -> PtResult<CheckPolicy>;
+    fn queued_runs(&self, _repo: &str) -> PtResult<(usize, Vec<QueuedRun>)> {
+        Ok((0, Vec::new()))
+    }
 }
 fn pull_ref(v: &Value) -> PtResult<Ref> {
     let repo = match v.get("repo").ok_or_else(malformed)? {
@@ -448,6 +461,25 @@ impl<R: GhRunner> PullReads for GhCliTransport<R> {
             }
         }
         Ok(CheckPolicy { required: checks })
+    }
+    fn queued_runs(&self, repo: &str) -> PtResult<(usize, Vec<QueuedRun>)> {
+        RepoSlug::parse(repo)?;
+        let body = self.get::<Value>(&format!(
+            "repos/{repo}/actions/runs?status=queued&per_page=30"
+        ))?;
+        let total = body["total_count"].as_u64().ok_or_else(malformed)? as usize;
+        let mut out = Vec::new();
+        for item in body["workflow_runs"].as_array().ok_or_else(malformed)? {
+            out.push(QueuedRun {
+                id: positive(item, "id")?,
+                name: text(item, "name")?.into(),
+                run_number: positive(item, "run_number")?,
+                branch: nullable(item, "head_branch")?,
+                created_at: timestamp(item, "created_at")?,
+                url: nullable(item, "html_url")?,
+            });
+        }
+        Ok((total, out))
     }
 }
 

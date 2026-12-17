@@ -1677,22 +1677,37 @@ fn parse_resolve(cur: &mut Cursor<'_>) -> PtResult<CliAction> {
 fn parse_public_brief(cur: &mut Cursor<'_>) -> PtResult<CliAction> {
     let invalid = || {
         PtError::invalid(
-            "public-brief requires a task, --ref BRANCH --instructions FILE|- --refresh",
+            "public-brief requires <id> --refresh [--repo OWNER/REPO] [--ref BRANCH] [--base SHA] [--branch TOPIC] [--patch-only] [--policy plain|redtape] [--instructions FILE|-]",
         )
     };
     let seq = parse_task_selector(cur.next().ok_or_else(invalid)?)?;
     let mut repo = None;
     let mut base = None;
     let mut branch = None;
+    let mut work_branch = None;
+    let mut patch_only = false;
+    let mut policy = None;
     let mut file = None;
     let mut refresh = false;
     while let Some(tok) = cur.next() {
         let (f, v) = split_flag(tok);
         match f {
             "--refresh" if v.is_none() && !refresh => refresh = true,
+            "--patch-only" if v.is_none() && !patch_only => patch_only = true,
             "--repo" if repo.is_none() => repo = Some(required_value(f, v, cur)?.to_owned()),
             "--base" if base.is_none() => base = Some(required_value(f, v, cur)?.to_owned()),
             "--ref" if branch.is_none() => branch = Some(required_value(f, v, cur)?.to_owned()),
+            "--branch" if work_branch.is_none() => {
+                work_branch = Some(required_value(f, v, cur)?.to_owned())
+            }
+            "--policy" if policy.is_none() => {
+                let raw = required_value(f, v, cur)?;
+                policy = Some(match raw {
+                    "plain" => papertiger_core::WorkerPolicy::Plain,
+                    "redtape" => papertiger_core::WorkerPolicy::Redtape,
+                    _ => return Err(PtError::invalid("expected --policy plain|redtape")),
+                });
+            }
             "--instructions" if file.is_none() => file = Some(required_value(f, v, cur)?),
             _ => return Err(invalid()),
         }
@@ -1700,9 +1715,23 @@ fn parse_public_brief(cur: &mut Cursor<'_>) -> PtResult<CliAction> {
     if !refresh {
         return Err(invalid());
     }
-    let branch = branch.ok_or_else(invalid)?;
-    papertiger_core::validate_branch(&branch)?;
-    let instructions = serde_json::from_str(&read_text_source(file.ok_or_else(invalid)?)?)?;
+    if let Some(ref b) = branch {
+        papertiger_core::validate_branch(b)?;
+    }
+    let mut instructions: papertiger_core::WorkerInstructions = match file {
+        Some(src) => serde_json::from_str(&read_text_source(src)?)?,
+        None => papertiger_core::WorkerInstructions::default(),
+    };
+    if let Some(wb) = work_branch {
+        papertiger_core::validate_branch(&wb)?;
+        instructions.branch = Some(wb);
+    }
+    if patch_only {
+        instructions.allow_draft = Some(false);
+    }
+    if let Some(p) = policy {
+        instructions.policy = Some(p);
+    }
     Ok(CliAction::Ops(Command::PublicBrief(Box::new(
         papertiger_core::BriefRequest {
             seq,

@@ -572,11 +572,28 @@ fn render_agent(outcome: &Outcome) -> String {
                 }
             }
             for c in &report.clusters {
+                let noise = if c.noise_paths.is_empty() {
+                    String::new()
+                } else {
+                    format!(" noise={:?}", c.noise_paths)
+                };
                 let _ = writeln!(
                     out,
-                    "compare {:?}: {:?} paths={:?} candidate_supersession={}",
+                    "compare {:?}: {:?} paths={:?}{noise} candidate_supersession={}",
                     c.members, c.why, c.paths, c.candidate_supersession
                 );
+            }
+            if let Some(total) = report.queued_runs_total
+                && total > 0
+            {
+                let _ = writeln!(out, "queued_runs: {total}");
+                for run in report.queued_runs.iter().take(10) {
+                    let _ = writeln!(
+                        out,
+                        "  queued #{} {:?} branch={:?} since={} {:?}",
+                        run.run_number, run.name, run.branch, run.created_at, run.url
+                    );
+                }
             }
             for gap in &report.gaps {
                 let _ = writeln!(out, "gap: {gap:?}");

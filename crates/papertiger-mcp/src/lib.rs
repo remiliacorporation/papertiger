@@ -121,11 +121,11 @@ fn sync_properties() -> Value {
     for (ty, keys) in [
         (
             "string",
-            "id ref base conflict_id resolution rev repo issue attach parent plan kind confirm since operation",
+            "id ref base branch policy conflict_id resolution rev repo issue attach parent plan kind confirm since operation",
         ),
         (
             "boolean",
-            "refresh revoke dry_run recover create scan adopt_plain apply",
+            "refresh patch_only revoke dry_run recover create scan adopt_plain apply",
         ),
         ("object", "instructions value fields snapshot"),
     ] {
@@ -534,6 +534,10 @@ fn sync_command(args: &Value) -> PtResult<Command> {
         #[serde(rename = "ref")]
         branch: Option<String>,
         base: Option<String>,
+        #[serde(rename = "branch")]
+        work_branch: Option<String>,
+        patch_only: Option<bool>,
+        policy: Option<papertiger_core::WorkerPolicy>,
         instructions: Option<papertiger_core::WorkerInstructions>,
         refresh: Option<bool>,
         conflict_id: Option<String>,
@@ -586,19 +590,39 @@ fn sync_command(args: &Value) -> PtResult<Command> {
                 && map.keys().all(|k| {
                     matches!(
                         k.as_str(),
-                        "action" | "id" | "repo" | "ref" | "base" | "instructions" | "refresh"
+                        "action"
+                            | "id"
+                            | "repo"
+                            | "ref"
+                            | "base"
+                            | "branch"
+                            | "patch_only"
+                            | "policy"
+                            | "instructions"
+                            | "refresh"
                     )
                 }) =>
         {
-            let branch = a.branch.ok_or_else(bad)?;
-            let instructions = a.instructions.ok_or_else(bad)?;
-            instructions.validate(&branch)?;
+            let mut instructions = a.instructions.unwrap_or_default();
+            if let Some(wb) = a.work_branch {
+                papertiger_core::validate_branch(&wb)?;
+                instructions.branch = Some(wb);
+            }
+            if a.patch_only == Some(true) {
+                instructions.allow_draft = Some(false);
+            }
+            if let Some(p) = a.policy {
+                instructions.policy = Some(p);
+            }
+            if let Some(ref b) = a.branch {
+                instructions.validate(b)?;
+            }
             Ok(Command::PublicBrief(Box::new(
                 papertiger_core::BriefRequest {
                     seq: parse_task_selector(&a.id.ok_or_else(bad)?)?,
                     repo: a.repo,
                     base: a.base,
-                    branch,
+                    branch: a.branch,
                     instructions,
                     refresh: true,
                 },

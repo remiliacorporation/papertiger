@@ -5,8 +5,9 @@ use crate::{
     sync::bound_key,
 };
 use papertiger_core::{
-    BriefContext, BriefInputs, BriefRequest, PtError, PtResult, PublicIssue, RepoSlug, SessionInfo,
-    VerifiedTarget, WorkerBrief, parse_issue_body, render_public_brief, sha256_hex, validate_oid,
+    BriefContext, BriefInputs, BriefRequest, NativeInstructions, PtError, PtResult, PublicIssue,
+    RepoSlug, SessionInfo, VerifiedTarget, WorkerBrief, WorkerPolicy, now_rfc3339,
+    parse_issue_body, render_public_brief, sha256_hex, validate_branch, validate_oid,
 };
 use papertiger_store::Store;
 use std::collections::BTreeMap;
@@ -16,8 +17,9 @@ fn stale() -> PtError {
 fn verify_issue(
     gh: &dyn GitHubTransport,
     inputs: &BriefInputs,
-    req: &BriefRequest,
-) -> PtResult<Option<PublicIssue>> {
+    policy: WorkerPolicy,
+    explicit_native: Option<&NativeInstructions>,
+) -> PtResult<(Option<PublicIssue>, Option<NativeInstructions>)> {
     let mut verified = vec![];
     for (binding, digest) in &inputs.prerequisite_bindings {
         let key = bound_key(binding)?;
@@ -42,7 +44,7 @@ fn verify_issue(
         verified.push(key);
     }
     let Some(binding) = &inputs.binding else {
-        return Ok(None);
+        return Ok((None, explicit_native.cloned()));
     };
     let key = bound_key(binding)?;
     let mut cache = BTreeMap::new();
@@ -64,24 +66,48 @@ fn verify_issue(
     {
         return Err(stale());
     }
-    if let Some(native) = &req.instructions.native {
+    let derived_native = if policy == WorkerPolicy::Redtape {
         let parsed = parse_issue_body(o.raw_body.as_deref().ok_or_else(stale)?, &o.labels);
         let check = parsed.analysis.done_check.ok_or_else(stale)?;
-        if native.body_sha256 != o.body_digest
-            || native.check != check.command
-            || Some(native.expected_exit) != check.exit
-            || native.match_text != check.match_text
-            || !parsed.analysis.needs.is_empty()
-        {
+        if !parsed.analysis.needs.is_empty() {
             return Err(stale());
         }
-    }
-    Ok(Some(PublicIssue {
-        url: key.url,
-        updated_at: snap.updated_at.clone(),
-        raw_sha256: o.body_digest,
-        dialect: o.dialect,
-    }))
+        if let Some(native) = explicit_native {
+            if native.body_sha256 != o.body_digest
+                || native.check != check.command
+                || Some(native.expected_exit) != check.exit
+                || native.match_text != check.match_text
+            {
+                return Err(stale());
+            }
+            Some(native.clone())
+        } else {
+            Some(NativeInstructions {
+                body_sha256: o.body_digest.clone(),
+                claim: format!(
+                    "Claim {}#{} before editing.",
+                    key.repository.full_name, key.number
+                ),
+                pin: "Pin failing Done-check before editing.".into(),
+                task_trailer: format!("Task: {}#{}", key.repository.full_name, key.number),
+                pin_trailer: "Pin: <comment-id>".into(),
+                check: check.command,
+                expected_exit: check.exit.unwrap_or(0),
+                match_text: check.match_text,
+            })
+        }
+    } else {
+        explicit_native.cloned()
+    };
+    Ok((
+        Some(PublicIssue {
+            url: key.url,
+            updated_at: snap.updated_at.clone(),
+            raw_sha256: o.body_digest,
+            dialect: o.dialect,
+        }),
+        derived_native,
+    ))
 }
 pub fn verified_brief(
     store: &Store,
@@ -96,12 +122,22 @@ pub fn verified_brief(
         ));
     }
     RepoSlug::parse(repo)?;
-    req.instructions.validate(&req.branch)?;
     if let Some(base) = &req.base {
         validate_oid(base)?;
     }
-    let inputs = store.brief_inputs(req.seq, repo, req.instructions.policy)?;
     let dest = gh.repository(repo)?;
+    let target_branch = req
+        .branch
+        .as_deref()
+        .unwrap_or(&dest.default_branch)
+        .to_string();
+    validate_branch(&target_branch)?;
+    req.instructions.validate(&target_branch)?;
+    let effective_policy = match req.instructions.policy {
+        Some(p) => p,
+        None => store.binding_policy(req.seq, repo)?,
+    };
+    let inputs = store.brief_inputs(req.seq, repo, effective_policy)?;
     if !dest.key.full_name.eq_ignore_ascii_case(repo)
         || inputs.binding.as_ref().is_some_and(|b| {
             b.repository_id != Some(dest.key.id) || b.repository != dest.key.full_name
@@ -109,7 +145,7 @@ pub fn verified_brief(
     {
         return Err(stale());
     }
-    let base = gh.branch_tip(&dest.key.full_name, &req.branch)?;
+    let base = gh.branch_tip(&dest.key.full_name, &target_branch)?;
     validate_oid(&base)?;
     if req
         .base
@@ -118,22 +154,49 @@ pub fn verified_brief(
     {
         return Err(stale());
     }
-    let issue = verify_issue(gh, &inputs, req)?;
+    let (issue, native) = verify_issue(
+        gh,
+        &inputs,
+        effective_policy,
+        req.instructions.native.as_ref(),
+    )?;
+    let mut instructions = req.instructions.clone();
+    instructions.policy = Some(effective_policy);
+    instructions.native = native;
+    if instructions.neighbors.is_empty()
+        && instructions.scanned_at.is_none()
+        && let Ok(reads) = gh.pull_reads()
+        && let Ok(pulls) = reads.list_pulls(&dest.key.full_name, "open")
+    {
+        instructions.neighbors = pulls
+            .into_iter()
+            .take(20)
+            .map(|p| format!("#{} {}", p.number, p.head.name))
+            .collect();
+        instructions.scanned_at = Some(now_rfc3339());
+        instructions.coverage = Some("live".into());
+    }
     let context = BriefContext {
         target: VerifiedTarget {
             repo: dest.key.clone(),
-            branch: req.branch.clone(),
+            branch: target_branch.clone(),
             base: base.clone(),
         },
         issue,
         prerequisites: inputs.prerequisites.clone(),
-        instructions: req.instructions.clone(),
+        instructions,
     };
     let markdown = render_public_brief(&inputs.contract, &context)?;
+    let (recheck_issue, _) = verify_issue(
+        gh,
+        &inputs,
+        effective_policy,
+        req.instructions.native.as_ref(),
+    )?;
     if gh.repository(repo)? != dest
-        || verify_issue(gh, &inputs, req)? != context.issue
-        || gh.branch_tip(&dest.key.full_name, &req.branch)? != base
-        || store.brief_inputs(req.seq, repo, req.instructions.policy)? != inputs
+        || recheck_issue != context.issue
+        || gh.branch_tip(&dest.key.full_name, &target_branch)? != base
+        || store.brief_inputs(req.seq, repo, effective_policy)? != inputs
     {
         return Err(stale());
     }

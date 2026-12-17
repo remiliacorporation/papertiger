@@ -1381,7 +1381,25 @@ fn brief_verifies_selected_branch_and_refuses_stale_or_private_work() {
             },
         )
         .unwrap();
-    let mut req=BriefRequest{seq:1,repo:Some(repo.into()),refresh:true,branch:"release/1".into(),base:Some("a".repeat(40)),instructions:serde_json::from_value(json!({"tools":["git 2.45"],"bootstrap":["git status"],"owned":["docs/"],"exclusions":[],"new_paths":[],"shared":[],"shared_editor":"none","neighbors":[],"scanned_at":"2026-12-17T00:00:00Z","coverage":"complete","branch":"worker/docs","review_utc":"2026-12-17T01:00:00Z","time_stop":"30 minutes","spend_stop":"zero","integration_owner":"maintainer","return_channel":"review thread","policy":"plain","allow_draft":false})).unwrap()};
+    // Zero-JSON interactive public-brief works with auto-derived defaults (default branch, onno/ topic branch, scope).
+    let minimal = BriefRequest {
+        seq: 1,
+        repo: Some(repo.into()),
+        refresh: true,
+        branch: None,
+        base: None,
+        instructions: papertiger_core::WorkerInstructions::default(),
+    };
+    let auto_brief = crate::verified_brief(&st, &s, &gh, repo, &minimal).unwrap();
+    assert!(
+        auto_brief
+            .markdown
+            .contains("git switch -c onno/startup-guide")
+    );
+    assert!(auto_brief.markdown.contains("- Owned: docs/"));
+    assert!(auto_brief.markdown.contains("one draft only"));
+
+    let mut req=BriefRequest{seq:1,repo:Some(repo.into()),refresh:true,branch:Some("release/1".into()),base:Some("a".repeat(40)),instructions:serde_json::from_value(json!({"tools":["git 2.45"],"bootstrap":["git status"],"owned":["docs/"],"exclusions":[],"new_paths":[],"shared":[],"shared_editor":"none","neighbors":[],"scanned_at":"2026-12-17T00:00:00Z","coverage":"complete","branch":"worker/docs","review_utc":"2026-12-17T01:00:00Z","time_stop":"30 minutes","spend_stop":"zero","integration_owner":"maintainer","return_channel":"review thread","policy":"plain","allow_draft":false})).unwrap()};
     let brief = crate::verified_brief(&st, &s, &gh, repo, &req).unwrap();
     assert_eq!(
         brief.digest,
@@ -1408,9 +1426,9 @@ fn brief_verifies_selected_branch_and_refuses_stale_or_private_work() {
     req.base = Some("b".repeat(40));
     assert!(crate::verified_brief(&st, &s, &gh, repo, &req).is_err());
     req.base = None;
-    req.instructions.tools.clear();
+    req.instructions.branch = Some("release/1".into());
     assert!(crate::verified_brief(&st, &s, &gh, repo, &req).is_err());
-    req.instructions.tools.push("git 2.45".into());
+    req.instructions.branch = Some("worker/docs".into());
     let mut snap = snapshot(repo, 1, 1);
     snap.title = draft.title;
     snap.body = Some(draft.body);
@@ -1427,11 +1445,11 @@ fn brief_verifies_selected_branch_and_refuses_stale_or_private_work() {
     };
     input.expected = st.admission_digest(&input).unwrap();
     st.admit_issue(&s, &input).unwrap();
-    req.instructions.allow_draft = true;
+    req.instructions.allow_draft = Some(true);
     let brief = crate::verified_brief(&st, &s, &gh, repo, &req).unwrap();
     assert!(brief.markdown.contains(&snap.key.url) && brief.markdown.contains("one draft only"));
     assert!(
-        st.brief_inputs(1, "org/other", req.instructions.policy)
+        st.brief_inputs(1, "org/other", req.instructions.effective_policy())
             .is_err()
     );
     gh.state
@@ -1446,7 +1464,14 @@ fn brief_verifies_selected_branch_and_refuses_stale_or_private_work() {
     snap.body = Some(body.into());
     gh.state.lock().unwrap().issues.insert((1, 1), snap.clone());
     sync_repository(&mut st, &s, &gh, repo).unwrap();
-    req.instructions.policy = papertiger_core::WorkerPolicy::Redtape;
+    // Auto-detected Redtape policy derives native instructions straight from verified live issue!
+    let auto_redtape = crate::verified_brief(&st, &s, &gh, repo, &minimal).unwrap();
+    assert!(
+        auto_redtape.markdown.contains("Task: org/demo#1")
+            && auto_redtape.markdown.contains("expect exit 0")
+            && auto_redtape.markdown.contains("git diff --check")
+    );
+    req.instructions.policy = Some(papertiger_core::WorkerPolicy::Redtape);
     req.instructions.native = Some(papertiger_core::NativeInstructions {
         body_sha256: papertiger_core::sha256_hex(body.as_bytes()),
         claim: "Claim in review thread".into(),
@@ -1464,7 +1489,20 @@ fn brief_verifies_selected_branch_and_refuses_stale_or_private_work() {
     req.instructions.native.as_mut().unwrap().expected_exit = 1;
     assert!(crate::verified_brief(&st, &s, &gh, repo, &req).is_err());
     st.task_tag_add(&s, 1, "private").unwrap();
-    assert!(st.brief_inputs(1, repo, req.instructions.policy).is_err());
+    assert!(
+        st.brief_inputs(1, repo, req.instructions.effective_policy())
+            .is_err()
+    );
+}
+
+#[test]
+fn swoop_separates_noise_paths_from_hand_written_overlaps() {
+    assert!(crate::swoop::is_noise_path("bun.lock"));
+    assert!(crate::swoop::is_noise_path("vendor/remilia-sdk/a.ts"));
+    assert!(crate::swoop::is_noise_path(".moonveil/ledger/foo.json"));
+    assert!(crate::swoop::is_noise_path("packages/api/types.gen.ts"));
+    assert!(!crate::swoop::is_noise_path("src/main.rs"));
+    assert!(!crate::swoop::is_noise_path("Cargo.toml"));
 }
 #[test]
 fn branch_lookup_encodes_path_and_checks_exact_name() {

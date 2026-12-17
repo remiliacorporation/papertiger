@@ -507,6 +507,26 @@ fn observed_digest(db: &Connection, b: &WorkBinding) -> PtResult<String> {
 impl Store {
     /// A fresh read snapshot, not an outbound authorization. A native issue may be observed
     /// without owning its body, but the adapter must verify the reviewed raw hash and check.
+    pub fn binding_policy(&self, seq: i64, repo: &str) -> PtResult<WorkerPolicy> {
+        let dialect: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT o.dialect FROM tasks t
+                 JOIN task_work_bindings tw ON tw.task_id = t.task_id
+                 JOIN work_bindings b ON b.work_uid = tw.work_uid
+                 JOIN work_observations o ON o.binding_id = b.binding_id
+                 WHERE t.seq = ?1 AND lower(b.repository) = lower(?2) AND b.identity_state = 'confirmed'
+                 LIMIT 1",
+                params![seq, repo],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(map_sql_err)?;
+        Ok(match dialect.as_deref() {
+            Some("redtape_hand" | "redtape_form") => WorkerPolicy::Redtape,
+            _ => WorkerPolicy::Plain,
+        })
+    }
     pub fn brief_inputs(
         &self,
         seq: i64,

@@ -2,7 +2,7 @@
 use crate::{
     GitHubTransport, RepoInfo,
     intake::{IssueGraph, ScanBudget, traverse},
-    pulls::{ChangedFile, CheckReport, PullDetail, Requirement, Review, evaluate},
+    pulls::{ChangedFile, CheckReport, PullDetail, QueuedRun, Requirement, Review, evaluate},
 };
 use papertiger_core::{
     IssueState, PtError, PtResult, RepoSlug, format_rfc3339_utc_millis, now_rfc3339,
@@ -95,6 +95,8 @@ pub struct Cluster {
     pub members: Vec<i64>,
     pub why: BTreeSet<String>,
     pub paths: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub noise_paths: BTreeSet<String>,
     pub candidate_supersession: bool,
 }
 #[derive(Debug, Clone, Serialize)]
@@ -110,6 +112,29 @@ pub struct SwoopReport {
     pub snapshots: Vec<PullSnapshot>,
     pub gaps: Vec<String>,
     pub graph: IssueGraph,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queued_runs_total: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub queued_runs: Vec<QueuedRun>,
+}
+
+pub fn is_noise_path(path: &str) -> bool {
+    let leaf = path.rsplit('/').next().unwrap_or(path);
+    matches!(
+        leaf,
+        "bun.lock"
+            | "bun.lockb"
+            | "package-lock.json"
+            | "pnpm-lock.yaml"
+            | "yarn.lock"
+            | "Cargo.lock"
+            | "go.sum"
+    ) || path.starts_with("vendor/")
+        || path.contains("/vendor/")
+        || path.starts_with(".moonveil/ledger/")
+        || leaf.ends_with(".gen.ts")
+        || leaf.ends_with(".gen.json")
+        || leaf.ends_with(".snap")
 }
 fn cache(snapshot: &serde_json::Value) -> PtResult<BTreeMap<i64, PullSnapshot>> {
     let bad = || PtError::invalid("expected an intact swoop.v1 JSON report");
@@ -235,15 +260,11 @@ fn clusters(members: &[Member], snapshots: &[PullSnapshot]) -> Vec<Cluster> {
     }
     for (path, ids) in paths {
         let leaf = path.rsplit('/').next().unwrap_or(&path);
-        let kind = if matches!(
+        let kind = if is_noise_path(&path) {
+            "noise"
+        } else if matches!(
             leaf,
-            "Cargo.toml"
-                | "Cargo.lock"
-                | "package.json"
-                | "go.mod"
-                | "pyproject.toml"
-                | "lib.rs"
-                | "index.ts"
+            "Cargo.toml" | "package.json" | "go.mod" | "pyproject.toml" | "lib.rs" | "index.ts"
         ) || leaf.ends_with(".proto")
         {
             "shared interface"
@@ -273,10 +294,14 @@ fn clusters(members: &[Member], snapshots: &[PullSnapshot]) -> Vec<Cluster> {
             members: key,
             why: BTreeSet::new(),
             paths: BTreeSet::new(),
+            noise_paths: BTreeSet::new(),
             candidate_supersession: false,
         });
         if kind == "path" || kind == "shared interface" {
             cluster.paths.insert(value);
+            cluster.why.insert(kind);
+        } else if kind == "noise" {
+            cluster.noise_paths.insert(value);
             cluster.why.insert(kind);
         } else {
             cluster.candidate_supersession |= kind == "issue" || kind == "outcome";
@@ -612,9 +637,16 @@ pub fn swoop(gh: &dyn GitHubTransport, req: &SwoopRequest) -> PtResult<SwoopRepo
             s.complete = false;
         }
     }
+    let (queued_runs_total, queued_runs) = match reads.queued_runs(repo) {
+        Ok((total, runs)) => (Some(total), runs),
+        Err(_) => (None, Vec::new()),
+    };
     let clusters = clusters(&members, &snapshots);
     let collisions: BTreeSet<_> = clusters
         .iter()
+        .filter(|c| {
+            !c.paths.is_empty() || c.candidate_supersession || c.why.iter().any(|w| w != "noise")
+        })
         .flat_map(|c| c.members.iter().copied())
         .collect();
     for m in &mut members {
@@ -674,5 +706,7 @@ pub fn swoop(gh: &dyn GitHubTransport, req: &SwoopRequest) -> PtResult<SwoopRepo
         snapshots,
         gaps,
         graph,
+        queued_runs_total,
+        queued_runs,
     })
 }
