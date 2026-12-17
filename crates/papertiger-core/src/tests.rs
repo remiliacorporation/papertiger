@@ -122,8 +122,22 @@ fn three_way_reconciliation_merges_disjoint_and_surfaces_conflicts() {
     local_conflict.acceptance[0].text = "Closing restores focus to last active control.".into();
     let res2 = reconcile_three_way(&base, &local_conflict, &remote, "2026-12-12T20:00:00.000Z");
     assert_eq!(res2.conflicts.len(), 1);
-    assert_eq!(res2.conflicts[0].field, "acceptance");
+    assert_eq!(res2.conflicts[0].field, WorkField::Acceptance);
     assert!(res2.conflicts[0].invalidates_proofs);
+    assert_eq!(res2.merged, local_conflict);
+    let mut both = base.clone();
+    both.acceptance[0].checked = true;
+    both.title = "New".into();
+    assert_eq!(both.obligation_digest(), base.obligation_digest());
+    both.proof.push("report, trace".into());
+    let same = reconcile_three_way(&base, &both, &both, "");
+    assert!(
+        same.changed_locally
+            && same.changed_remotely
+            && same.conflicts.is_empty()
+            && !same.acceptance_changed
+    );
+    assert_ne!(base.obligation_digest(), both.obligation_digest());
 }
 
 #[test]
@@ -161,6 +175,19 @@ fn github_markdown_roundtrips_and_detects_unstructured_human_edits() {
     assert!(parsed.acceptance[0].checked);
     assert_eq!(parsed.scope, vec!["src/profile/"]);
     assert_eq!(parsed.proof, vec!["mobile-390"]);
+    assert_eq!(parsed.verification, contract.verification);
+    assert_eq!(parsed.analysis.dialect, BodyDialect::Plain);
+    let mut invalid = contract.clone();
+    invalid.verification[0].check = "Proof: ambiguous".into();
+    assert!(render_github_markdown(&invalid).is_err());
+    let mut invalid = contract.clone();
+    invalid
+        .outcome
+        .push_str("\n\n## Acceptance\n\n- [ ] injected");
+    assert!(render_github_markdown(&invalid).is_err());
+    let mut invalid = contract;
+    invalid.acceptance[0].text.push_str("\n- [x] additional");
+    assert!(render_github_markdown(&invalid).is_err());
 
     let unstructured = parse_github_markdown("Maya rewrote the issue completely in free prose.");
     assert!(!unstructured.structured_complete);
@@ -168,4 +195,153 @@ fn github_markdown_roundtrips_and_detects_unstructured_human_edits() {
         unstructured.outcome,
         "Maya rewrote the issue completely in free prose."
     );
+}
+
+#[test]
+fn plain_parser_refuses_unknown_duplicate_mixed_and_fenced_headings() {
+    let canonical = "## Outcome\n\nShip café ☕.\n";
+    assert!(parse_github_markdown(canonical).analysis.round_trips);
+    for body in [
+        format!("preamble\n{canonical}"),
+        format!("{canonical}\n## Notes\n\nDo not discard.\n"),
+        format!("{canonical}\n{canonical}"),
+        format!("{canonical}\n### What\n\nNative\n"),
+        format!("{canonical}\n## Acceptance\n\n- [ ] one\n  continuation\n"),
+        format!("{canonical}\n## Scope\n\n- `broken\n"),
+        format!("{canonical}\n## Verification\n\n- Proof: one\n- command\n"),
+        format!("{canonical}<!--\n## Acceptance\n-->\n"),
+        format!("{canonical}<!-- hidden"),
+        format!("{canonical}```\nno end\n"),
+        format!("````\n```\n{canonical}````\n"),
+        format!("~~~md\n{canonical}~~~\n"),
+        canonical.replace('\n', "\r\n"),
+        canonical.trim_end().into(),
+        "## Outcome\n\n\n".into(),
+    ] {
+        let parsed = parse_github_markdown(&body);
+        assert!(!parsed.structured_complete, "{body:?}");
+        assert!(!parsed.analysis.round_trips);
+        assert_eq!(parsed.outcome, body);
+        assert_eq!(parsed.analysis.unknown_ranges, [(0, body.len())]);
+    }
+}
+
+#[test]
+fn redtape_hand_and_form_preserve_gherkin_scope_exit_and_comments() {
+    for (heading, dialect, fence) in [
+        ("##", BodyDialect::RedtapeHand, "```"),
+        ("###", BodyDialect::RedtapeForm, "~~~~"),
+    ] {
+        let acceptance = format!(
+            "{fence}gherkin\r\nGiven a café\r\nWhen opened\r\nThen focus returns\r\n_Rules out:_ stale focus\r\n## Not a heading\r\n{fence}\r\n"
+        );
+        let body = format!(
+            "<!-- template\r\n## What\r\n-->\r\n{heading} What\r\n\r\nRestore focus\r\n{heading} Scope\r\n- **Where:** `src/a.rs`, `src/b.rs`\r\n- **Creates**: `tests/focus.rs`\r\n- **Out of scope:** No changes to tabs.\r\n{heading} Needs\r\n- org/repo#12\r\n{heading} Acceptance\r\n{acceptance}{heading} Spec\r\nspec/focus\r\n{heading} Attribution\r\nteam\r\n{heading} Done-check\r\n{fence}sh\r\nexample check\r\n{fence}\r\nExit 2, matching `ok.*`.\r\n"
+        );
+        let parsed = parse_github_markdown(&body);
+        assert!(!parsed.structured_complete);
+        assert_eq!(parsed.analysis.dialect, dialect);
+        assert_eq!(parsed.outcome, "Restore focus");
+        assert_eq!(parsed.scope, ["src/a.rs", "src/b.rs"]);
+        assert_eq!(parsed.analysis.creates, ["tests/focus.rs"]);
+        assert_eq!(parsed.analysis.exclusions, ["No changes to tabs."]);
+        assert_eq!(parsed.analysis.acceptance_blocks, [acceptance]);
+        assert_eq!(parsed.analysis.needs, ["- org/repo#12"]);
+        assert_eq!(parsed.analysis.spec.as_deref(), Some("spec/focus"));
+        assert_eq!(parsed.analysis.attribution.as_deref(), Some("team"));
+        let (start, end) = parsed.analysis.unknown_ranges[0];
+        assert!(body[start..end].starts_with("<!-- template"));
+        assert_eq!(
+            parsed.analysis.done_check,
+            Some(DoneCheck {
+                command: "example check".into(),
+                exit: Some(2),
+                match_text: Some("ok.*".into()),
+                fenced: true
+            })
+        );
+        assert!(parsed.verification.is_empty() && parsed.proof.is_empty());
+    }
+    let hand = "## What\nRestore focus\n## Where\n- `ui/`\n## Creates\n- `ui/test`\n## Out of scope\nTabs\n## Acceptance\nGiven a panel\nWhen dismissed\nThen focus returns\nRules out: focus loss\n## Done-check\nexample check\n";
+    let parsed = parse_github_markdown(hand);
+    assert_eq!(parsed.scope, ["ui/"]);
+    assert_eq!(parsed.analysis.creates, ["ui/test"]);
+    assert!(parsed.analysis.acceptance_blocks[0].contains("Rules out"));
+    assert_eq!(parsed.analysis.done_check.unwrap().exit, None);
+    for invalid in [
+        "Exit 999",
+        "Exit 0\nExit 1",
+        "## Done-check\nother",
+        "```sh\nmissing end",
+        "```sh\na\n```\n```sh\nb\n```",
+    ] {
+        let parsed = parse_github_markdown(&format!("{hand}{invalid}"));
+        assert!(parsed.analysis.done_check.is_none());
+        assert_eq!(parsed.analysis.dialect, BodyDialect::Ambiguous);
+    }
+}
+
+#[test]
+fn pack_requires_marker_and_label_not_btl_handle() {
+    let labels = ["task-pack".into()];
+    let marker = "<!-- task-pack example.v1#first-Step digest=1ac -->";
+    assert_eq!(
+        parse_issue_body(marker, &labels).analysis.dialect,
+        BodyDialect::GeneratedPack
+    );
+    assert_ne!(
+        parse_github_markdown(marker).analysis.dialect,
+        BodyDialect::GeneratedPack
+    );
+    for body in [
+        "<!-- btl-handle example -->".into(),
+        marker.replace("1ac", "1AC"),
+        marker.replace("#first", "#First"),
+        format!("```\n{marker}\n```"),
+        String::new(),
+        format!("{marker}{marker}"),
+    ] {
+        assert_ne!(
+            parse_issue_body(&body, &labels).analysis.dialect,
+            BodyDialect::GeneratedPack
+        );
+    }
+}
+#[test]
+fn privacy_covers_unc_temp_drives_home_mount_uuid_and_session_forms() {
+    for bad in [
+        r"\\server\share",
+        "//host/share",
+        "x=/tmp/secret",
+        "`/var/folders/x`",
+        "(/f/work)",
+        "[a](file:///Users/u)",
+        "~\\x",
+        "\u{2603}_g-19_",
+        "F%2d123",
+        "papertiger://local",
+        "--session sample",
+        "CODEX_THREAD_ID=sample",
+        "cursor:sample",
+        "0123456789abcdef0123456789abcdef",
+    ] {
+        assert!(find_leak(bad).is_some(), "{bad}");
+        assert!(
+            !require_leak_free("text", bad)
+                .unwrap_err()
+                .to_string()
+                .contains(bad)
+        );
+    }
+    for good in [
+        "https://github.com/a/repo/issues/1",
+        "RFC-123 src/x.rs #3",
+        &"a".repeat(40),
+        &"9".repeat(64),
+    ] {
+        assert!(find_leak(good).is_none(), "{good}");
+    }
+    for bad in ["/src", "a//b", "dir/../x", "dir/%2e%2e/x", "*.rs"] {
+        assert!(privacy::validate_scope(bad).is_err());
+    }
 }

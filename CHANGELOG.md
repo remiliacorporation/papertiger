@@ -6,6 +6,17 @@ All notable user-visible changes are documented here. Papertiger follows
 
 ## [Unreleased]
 
+- Added `swoop` for read-only PR inventory, collision candidates, exact-head checks and landed work awaiting evidence.
+
+- Added REST issue discovery and graph observation, with explicit digest-confirmed local intake. Unknown dependencies and unverified closures hold work rather than silently releasing it.
+
+- GitHub observations retain raw revisions. Plain Markdown must round-trip exactly; Redtape instructions are read as untrusted data, never executed or rewritten.
+
+- Schema v16 scopes issue observations and conflicts by binding and holds unverified legacy work. Upgrade v14/v15 with `init --backup NEW_PATH`. Restored v16 backups require local `sync --recover`; JSON exports are not backups.
+- Inbox review routing uses confirmed open, non-draft PRs, independently of the local commits route.
+
+- GitHub refresh is pull-only. Removed automatic sends, title adoption, child imports and task text rewrites. `public` curates local fields. `share` previews via GET; confirmation queues only. Reviewed plain issues reconcile into public fields only. `resolve` checks a fresh remote revision; differing choices await manual readback. Changed obligations require fresh local proof. `public-brief` requires explicit instructions and online `--refresh`; publication delivery is disabled.
+
 ## [2.0.0] - 2026-12-12
 
 Papertiger 2.0 is a ground-up rebuild into a seven-crate modular Rust workspace (`papertiger-core`, `papertiger-store`, `papertiger-git`, `papertiger-github`, `papertiger-ops`, `papertiger-mcp`, `papertiger-cli`) shipping as one self-contained native binary with `#![forbid(unsafe_code)]`, three direct external dependencies (`rusqlite`, `serde`, `serde_json`), lossless in-place schema migration from 1.0 (`v14 -> v15`), sub-millisecond reads and hybrid FTS5 search, revision-aware evidence verification, native stdio MCP, native Rust session hooks, and zero-lock-in GitHub multiplayer.

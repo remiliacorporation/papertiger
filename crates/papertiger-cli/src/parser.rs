@@ -257,7 +257,7 @@ pub fn parse_args(raw: &[String]) -> PtResult<ParsedCli> {
 
     let mut cur = Cursor::new(&rest[1..]);
     let action = match first {
-        "init" => CliAction::Ops(Command::Init),
+        "init" => parse_init(&mut cur)?,
         "orient" | "status" => parse_orient(&mut cur)?,
         "inbox" | "triage" => parse_inbox(&mut cur)?,
         "focus" | "next" => parse_focus(&mut cur)?,
@@ -284,7 +284,10 @@ pub fn parse_args(raw: &[String]) -> PtResult<ParsedCli> {
         "commit" => parse_commit(&mut cur)?,
         "reference" | "ref" => parse_reference(&mut cur)?,
         "evidence" => parse_evidence(&mut cur)?,
+        "public" => parse_public(&mut cur)?,
         "share" => parse_share(&mut cur)?,
+        "swoop" => parse_swoop(&mut cur)?,
+        "intake" => parse_intake(&mut cur)?,
         "sync" => parse_sync(&mut cur)?,
         "conflicts" => parse_conflicts(&mut cur)?,
         "resolve" => parse_resolve(&mut cur)?,
@@ -1470,41 +1473,157 @@ fn parse_evidence(cur: &mut Cursor<'_>) -> PtResult<CliAction> {
     )))
 }
 
+fn required_value<'a>(f: &str, v: Option<&'a str>, cur: &mut Cursor<'a>) -> PtResult<&'a str> {
+    let t = take_val(f, v, cur)?;
+    if t.trim().is_empty() || t.starts_with("--") {
+        return Err(PtError::invalid("missing flag value"));
+    }
+    Ok(t)
+}
+fn parse_public(cur: &mut Cursor<'_>) -> PtResult<CliAction> {
+    use papertiger_core::PublicEdit;
+    let seq = parse_task_selector(
+        cur.next()
+            .ok_or_else(|| PtError::invalid("public requires a task"))?,
+    )?;
+    let mut e = PublicEdit::default();
+    let mut file = None;
+    let mut cleared = std::collections::BTreeSet::new();
+    while let Some(tok) = cur.next() {
+        let (f, v) = split_flag(tok);
+        if f == "--revoke" && v.is_none() && !e.revoke {
+            e.revoke = true;
+            continue;
+        }
+        let val = required_value(f, v, cur)?.to_owned();
+        match f {
+            "--parent" if e.parent.is_none() && !e.clear_parent => {
+                e.parent = Some(parse_task_selector(&val)?)
+            }
+            "--needs" if !cleared.contains("needs") => e
+                .needs
+                .get_or_insert_default()
+                .push(parse_task_selector(&val)?),
+            "--clear" if val == "parent" && e.parent.is_none() && !e.clear_parent => {
+                e.clear_parent = true
+            }
+            "--clear" if val == "needs" && e.needs.is_none() => {
+                e.needs = Some(vec![]);
+                cleared.insert("needs");
+            }
+            "--rev" if e.rev.is_none() => e.rev = Some(val),
+            "--file" if file.is_none() => file = Some(val),
+            "--title" if e.title.is_none() => e.title = Some(val),
+            "--outcome" if e.outcome.is_none() => e.outcome = Some(val),
+            _ => {
+                let name = if f == "--clear" {
+                    val.as_str()
+                } else {
+                    f.trim_start_matches("--")
+                };
+                let (field, key) = match name {
+                    "acceptance" => (&mut e.acceptance, "acceptance"),
+                    "scope" => (&mut e.scope, "scope"),
+                    "verification" | "check" => (&mut e.verification, "verification"),
+                    "proof" => (&mut e.proof, "proof"),
+                    _ => return Err(PtError::invalid("unexpected public argument")),
+                };
+                if !f.starts_with("--") || cleared.contains(key) {
+                    return Err(PtError::invalid("invalid public field"));
+                }
+                if f == "--clear" {
+                    if field.is_some() {
+                        return Err(PtError::invalid("cannot clear and replace"));
+                    }
+                    cleared.insert(key);
+                    *field = Some(vec![]);
+                } else {
+                    field.get_or_insert_default().push(val);
+                }
+            }
+        }
+    }
+    if let Some(path) = file {
+        let rev = e.rev.take();
+        if e != PublicEdit::default() {
+            return Err(PtError::invalid("file replaces field arguments"));
+        }
+        e = serde_json::from_str(&read_text_source(&path)?)?;
+        if rev.is_some() {
+            if e.rev.is_some() {
+                return Err(PtError::invalid("duplicate revision"));
+            }
+            e.rev = rev;
+        }
+    }
+    Ok(CliAction::Ops(Command::Public {
+        seq,
+        edit: (e != PublicEdit::default()).then(|| Box::new(e)),
+    }))
+}
 fn parse_share(cur: &mut Cursor<'_>) -> PtResult<CliAction> {
     let mut seq = None;
     let mut repo = None;
-    let mut dry_run = false;
+    let mut confirm = None;
+    let mut dry = false;
     while let Some(tok) = cur.next() {
-        let (f, val) = split_flag(tok);
+        let (f, v) = split_flag(tok);
         match f {
-            "--repo" => repo = Some(take_val(f, val, cur)?.to_owned()),
-            "--dry-run" => dry_run = true,
-            other if other.starts_with('-') => {
-                return Err(PtError::invalid(format!(
-                    "unknown flag '{other}' for share"
-                )));
+            "--repo" if repo.is_none() => repo = Some(required_value(f, v, cur)?.into()),
+            "--confirm" if !dry && confirm.is_none() => {
+                confirm = Some(papertiger_core::validate_sha256(required_value(
+                    f, v, cur,
+                )?)?)
             }
-            id => seq = Some(parse_task_selector(id)?),
+            "--dry-run" if v.is_none() && !dry && confirm.is_none() => dry = true,
+            id if !id.starts_with('-') && seq.is_none() => seq = Some(parse_task_selector(id)?),
+            _ => return Err(PtError::invalid("invalid share arguments")),
         }
     }
-    let seq = seq.ok_or_else(|| PtError::invalid("share requires a task handle (e.g. G-447)"))?;
-    Ok(CliAction::Ops(Command::Share { seq, repo, dry_run }))
+    Ok(CliAction::Ops(Command::Share {
+        seq: seq.ok_or_else(|| PtError::invalid("share requires a task"))?,
+        repo,
+        confirm,
+    }))
 }
 
+fn parse_init(cur: &mut Cursor<'_>) -> PtResult<CliAction> {
+    let Some(tok) = cur.next() else {
+        return Ok(CliAction::Ops(Command::Init));
+    };
+    let (flag, value) = split_flag(tok);
+    if flag != "--backup" {
+        return Err(PtError::invalid("init accepts only --backup NEW_PATH"));
+    }
+    let dest = take_val(flag, value, cur)?;
+    if dest.trim().is_empty() || dest.starts_with('-') || cur.next().is_some() {
+        return Err(PtError::invalid("init requires a single new backup path"));
+    }
+    Ok(CliAction::Ops(Command::InitBackedUp { dest: dest.into() }))
+}
 fn parse_sync(cur: &mut Cursor<'_>) -> PtResult<CliAction> {
     let mut repo = None;
+    let mut confirm = None;
+    let mut apply = false;
     while let Some(tok) = cur.next() {
-        let (f, val) = split_flag(tok);
+        let (f, v) = split_flag(tok);
         match f {
-            "--repo" => repo = Some(take_val(f, val, cur)?.to_owned()),
-            other => {
-                return Err(PtError::invalid(format!(
-                    "unexpected argument '{other}' for sync"
-                )));
+            "--recover"
+                if v.is_none()
+                    && !apply
+                    && repo.is_none()
+                    && confirm.is_none()
+                    && cur.next().is_none() =>
+            {
+                return Ok(CliAction::Ops(Command::RecoverSync));
             }
+            "--repo" if repo.is_none() => repo = Some(strict_val(f, v, cur)?.to_owned()),
+            "--apply" | "--push" if v.is_none() && !apply => apply = true,
+            "--confirm" if confirm.is_none() => confirm = Some(strict_val(f, v, cur)?.to_owned()),
+            _ => return Err(PtError::invalid("unexpected or repeated argument for sync")),
         }
     }
-    Ok(CliAction::Ops(Command::Sync { repo }))
+    Ok(CliAction::Ops(Command::github_sync(repo, apply, confirm)?))
 }
 
 fn parse_conflicts(cur: &mut Cursor<'_>) -> PtResult<CliAction> {
@@ -1533,29 +1652,96 @@ fn parse_resolve(cur: &mut Cursor<'_>) -> PtResult<CliAction> {
         .next()
         .ok_or_else(|| PtError::invalid("resolve requires <keep_local|take_remote|merged>"))?
         .to_owned();
-    Ok(CliAction::Ops(Command::ResolveConflict {
-        conflict_id,
-        resolution,
-    }))
+    let mut rev = None;
+    let mut value = None;
+    while let Some(tok) = cur.next() {
+        let (f, v) = split_flag(tok);
+        match f {
+            "--rev" if rev.is_none() => rev = Some(required_value(f, v, cur)?.into()),
+            "--value-json" if value.is_none() => {
+                value = Some(serde_json::from_str(required_value(f, v, cur)?)?)
+            }
+            _ => return Err(PtError::invalid("unexpected resolve argument")),
+        }
+    }
+    Ok(CliAction::Ops(Command::ResolveConflict(Box::new(
+        papertiger_core::ResolveRequest::parse(
+            conflict_id,
+            rev.ok_or_else(|| PtError::invalid("resolve requires --rev TOKEN"))?,
+            &resolution,
+            value,
+        )?,
+    ))))
 }
 
 fn parse_public_brief(cur: &mut Cursor<'_>) -> PtResult<CliAction> {
-    let mut seq = None;
+    let invalid = || {
+        PtError::invalid(
+            "public-brief requires <id> --refresh [--repo OWNER/REPO] [--ref BRANCH] [--base SHA] [--branch TOPIC] [--patch-only] [--policy plain|redtape] [--instructions FILE|-]",
+        )
+    };
+    let seq = parse_task_selector(cur.next().ok_or_else(invalid)?)?;
     let mut repo = None;
+    let mut base = None;
+    let mut branch = None;
+    let mut work_branch = None;
+    let mut patch_only = false;
+    let mut policy = None;
+    let mut file = None;
+    let mut refresh = false;
     while let Some(tok) = cur.next() {
-        let (f, val) = split_flag(tok);
+        let (f, v) = split_flag(tok);
         match f {
-            "--repo" => repo = Some(take_val(f, val, cur)?.to_owned()),
-            other if other.starts_with('-') => {
-                return Err(PtError::invalid(format!(
-                    "unknown flag '{other}' for public-brief"
-                )));
+            "--refresh" if v.is_none() && !refresh => refresh = true,
+            "--patch-only" if v.is_none() && !patch_only => patch_only = true,
+            "--repo" if repo.is_none() => repo = Some(required_value(f, v, cur)?.to_owned()),
+            "--base" if base.is_none() => base = Some(required_value(f, v, cur)?.to_owned()),
+            "--ref" if branch.is_none() => branch = Some(required_value(f, v, cur)?.to_owned()),
+            "--branch" if work_branch.is_none() => {
+                work_branch = Some(required_value(f, v, cur)?.to_owned())
             }
-            id => seq = Some(parse_task_selector(id)?),
+            "--policy" if policy.is_none() => {
+                let raw = required_value(f, v, cur)?;
+                policy = Some(match raw {
+                    "plain" => papertiger_core::WorkerPolicy::Plain,
+                    "redtape" => papertiger_core::WorkerPolicy::Redtape,
+                    _ => return Err(PtError::invalid("expected --policy plain|redtape")),
+                });
+            }
+            "--instructions" if file.is_none() => file = Some(required_value(f, v, cur)?),
+            _ => return Err(invalid()),
         }
     }
-    let seq = seq.ok_or_else(|| PtError::invalid("public-brief requires a task handle"))?;
-    Ok(CliAction::Ops(Command::PublicBrief { seq, repo }))
+    if !refresh {
+        return Err(invalid());
+    }
+    if let Some(ref b) = branch {
+        papertiger_core::validate_branch(b)?;
+    }
+    let mut instructions: papertiger_core::WorkerInstructions = match file {
+        Some(src) => serde_json::from_str(&read_text_source(src)?)?,
+        None => papertiger_core::WorkerInstructions::default(),
+    };
+    if let Some(wb) = work_branch {
+        papertiger_core::validate_branch(&wb)?;
+        instructions.branch = Some(wb);
+    }
+    if patch_only {
+        instructions.allow_draft = Some(false);
+    }
+    if let Some(p) = policy {
+        instructions.policy = Some(p);
+    }
+    Ok(CliAction::Ops(Command::PublicBrief(Box::new(
+        papertiger_core::BriefRequest {
+            seq,
+            repo,
+            branch,
+            base,
+            instructions,
+            refresh,
+        },
+    ))))
 }
 
 fn parse_plan(cur: &mut Cursor<'_>) -> PtResult<CliAction> {
@@ -1812,4 +1998,67 @@ fn parse_evidence_authority(s: &str) -> PtResult<EvidenceAuthority> {
             "unknown evidence authority '{other}'; choose trusted_ci, human_attestation, agent_report, or external_observation"
         ))),
     }
+}
+
+fn strict_val<'a>(flag: &str, value: Option<&'a str>, cur: &mut Cursor<'a>) -> PtResult<&'a str> {
+    let raw = take_val(flag, value, cur)?;
+    if raw.trim().is_empty() || raw.starts_with("--") {
+        return Err(PtError::invalid(format!("{flag} requires a value")));
+    }
+    Ok(raw)
+}
+fn parse_intake(cur: &mut Cursor<'_>) -> PtResult<CliAction> {
+    let mut req = papertiger_ops::IntakeRequest::default();
+    while let Some(tok) = cur.next() {
+        let (f, v) = split_flag(tok);
+        match f {
+            "--scan" if v.is_none() && !req.scan => req.scan = true,
+            "--create" if v.is_none() && !req.create => req.create = true,
+            "--adopt-plain" if v.is_none() && !req.adopt_plain => req.adopt_plain = true,
+            "--repo" if req.repo.is_none() => req.repo = Some(strict_val(f, v, cur)?.into()),
+            "--plan" if req.plan.is_none() => req.plan = Some(strict_val(f, v, cur)?.into()),
+            "--state" if req.state.is_none() => req.state = Some(strict_val(f, v, cur)?.into()),
+            "--confirm" if req.confirm.is_none() => {
+                req.confirm = Some(strict_val(f, v, cur)?.into())
+            }
+            "--operation" if req.operation.is_none() => {
+                req.operation = Some(strict_val(f, v, cur)?.into())
+            }
+            "--attach" if req.attach.is_none() => {
+                req.attach = Some(parse_task_selector(strict_val(f, v, cur)?)?)
+            }
+            "--parent" if req.parent.is_none() => {
+                req.parent = Some(parse_task_selector(strict_val(f, v, cur)?)?)
+            }
+            "--kind" if req.kind.is_none() => {
+                req.kind = Some(TaskKind::parse_assignable(strict_val(f, v, cur)?)?)
+            }
+            locator if !locator.starts_with('-') && req.issue.is_none() => {
+                req.issue = Some(locator.into())
+            }
+            _ => return Err(PtError::invalid("unexpected or repeated intake argument")),
+        }
+    }
+    req.validate()?;
+    Ok(CliAction::Ops(Command::Intake(Box::new(req))))
+}
+
+fn parse_swoop(cur: &mut Cursor<'_>) -> PtResult<CliAction> {
+    let mut req = papertiger_ops::SwoopRequest::default();
+    while let Some(tok) = cur.next() {
+        let (f, v) = split_flag(tok);
+        match f {
+            "--repo" if req.repo.is_empty() => req.repo = strict_val(f, v, cur)?.into(),
+            "--since" if req.since.is_none() => req.since = Some(strict_val(f, v, cur)?.into()),
+            "--required" => req.required.push(strict_val(f, v, cur)?.into()),
+            "--snapshot" if req.snapshot.is_none() => {
+                req.snapshot = Some(serde_json::from_str(&read_text_source(strict_val(
+                    f, v, cur,
+                )?)?)?)
+            }
+            _ => return Err(PtError::invalid("unexpected or repeated swoop argument")),
+        }
+    }
+    req.validate()?;
+    Ok(CliAction::Ops(Command::Swoop(Box::new(req))))
 }

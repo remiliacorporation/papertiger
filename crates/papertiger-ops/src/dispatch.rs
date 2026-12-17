@@ -6,14 +6,16 @@ use papertiger_core::{
     CommitAssociation, EvidenceAuthority, EvidenceJudgment, EvidenceOutcome, GateKind,
     InboxSnapshot, OrientSnapshot, Plan, PlanStatus, Priority, PtError, PtResult, ReferenceKind,
     SearchResult, SessionInfo, SubtreeBrief, TaskDetail, TaskKind, WorkConflict,
-    render_public_brief,
 };
 use papertiger_git::{
     AuthorityResolution, RouteInfo, commit_exists, current_head, detect_github_repo,
     diff_changed_paths, repository_name, resolve_authority, resolve_commit_spec, route_clear,
     route_set, route_show,
 };
-use papertiger_github::{GhCliTransport, ShareReport, SyncReport, share_subtree, sync_repository};
+use papertiger_github::{
+    GhCliTransport, GitHubTransport, IntakeReport, IntakeRequest, ProcessGh, SyncReport, intake,
+    sync_repository,
+};
 use papertiger_store::Store;
 use papertiger_store::mutate::{
     ClaimFilter, DecomposeNode, DecomposeReceipt, FinishTask, MutationReceipt, NewEvidenceReceipt,
@@ -51,6 +53,10 @@ impl AppContext {
 #[derive(Debug, Clone)]
 pub enum Command {
     Init,
+    InitBackedUp {
+        dest: PathBuf,
+    },
+    RecoverSync,
     Orient {
         plan: Option<String>,
         limit: usize,
@@ -238,25 +244,26 @@ pub enum Command {
         outcome: EvidenceOutcome,
         authority: EvidenceAuthority,
     },
+    Public {
+        seq: i64,
+        edit: Option<Box<papertiger_core::PublicEdit>>,
+    },
     Share {
         seq: i64,
         repo: Option<String>,
-        dry_run: bool,
+        confirm: Option<String>,
     },
+    Intake(Box<IntakeRequest>),
+    Swoop(Box<crate::SwoopRequest>),
     Sync {
         repo: Option<String>,
+        apply: Option<String>,
     },
     Conflicts {
         include_resolved: bool,
     },
-    ResolveConflict {
-        conflict_id: String,
-        resolution: String,
-    },
-    PublicBrief {
-        seq: i64,
-        repo: Option<String>,
-    },
+    ResolveConflict(Box<papertiger_core::ResolveRequest>),
+    PublicBrief(Box<papertiger_core::BriefRequest>),
     RouteShow,
     RouteSet {
         target: PathBuf,
@@ -289,6 +296,35 @@ pub enum Command {
     },
 }
 
+impl Command {
+    /// Both transports must supply the switch AND the exact reviewed plan digest.
+    pub fn github_sync(
+        repo: Option<String>,
+        apply: bool,
+        confirm: Option<String>,
+    ) -> PtResult<Self> {
+        if let Some(slug) = &repo {
+            papertiger_core::RepoSlug::parse(slug)?;
+        }
+        if apply != confirm.is_some()
+            || confirm.as_ref().is_some_and(|s| {
+                s.len() != 64
+                    || !s
+                        .bytes()
+                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            })
+        {
+            return Err(PtError::invalid(
+                "delivery requires --apply --confirm PLAN_SHA256; omit both to pull only",
+            ));
+        }
+        Ok(Self::Sync {
+            repo,
+            apply: confirm,
+        })
+    }
+}
+
 #[derive(Debug, Serialize)]
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
 pub enum Outcome {
@@ -313,11 +349,15 @@ pub enum Outcome {
     Decompose(DecomposeReceipt),
     ClaimEmpty,
     Evidence(Vec<EvidenceJudgment>),
-    Share(ShareReport),
+
+    PublicBrief(papertiger_core::WorkerBrief),
+    Public(Box<papertiger_core::PublicDraft>),
+    Share(papertiger_core::ShareReport),
+    Intake(Box<IntakeReport>),
+    Swoop(Box<crate::SwoopReport>),
     Sync(SyncReport),
     Conflicts(Vec<WorkConflict>),
-    ConflictResolved(WorkConflict),
-    PublicBrief(String),
+
     Route(RouteInfo),
     Audit(AuditReport),
     Backup(BackupReceipt),
@@ -373,18 +413,89 @@ fn resolve_commits(
 }
 
 fn resolve_github_repo(cwd: &Path, explicit: Option<&str>) -> PtResult<String> {
-    if let Some(r) = explicit {
-        if r.contains('/') {
-            return Ok(r.trim().to_owned());
+    let slug = explicit
+        .map(str::to_owned)
+        .or_else(|| detect_github_repo(cwd))
+        .ok_or_else(|| PtError::invalid("pass --repo OWNER/REPO"))?;
+    papertiger_core::RepoSlug::parse(&slug)?;
+    Ok(slug)
+}
+
+pub fn execute_github(
+    ctx: &AppContext,
+    cmd: Command,
+    gh: &dyn GitHubTransport,
+) -> PtResult<Outcome> {
+    match cmd {
+        Command::ResolveConflict(req) => {
+            let mut store = Store::open_read_write(ctx.resolve().db_path)?;
+            Ok(Outcome::Conflicts(vec![
+                papertiger_github::sync::resolve_conflict(&mut store, &ctx.session, gh, &req)?,
+            ]))
         }
-        return Err(PtError::invalid(format!(
-            "GitHub repository must be 'owner/repo', got '{r}'"
-        )));
+        Command::PublicBrief(req) => {
+            let slug = resolve_github_repo(&ctx.cwd, req.repo.as_deref())?;
+            let store = Store::open_read_only(ctx.resolve().db_path)?;
+            Ok(Outcome::PublicBrief(papertiger_github::verified_brief(
+                &store,
+                &ctx.session,
+                gh,
+                &slug,
+                &req,
+            )?))
+        }
+        Command::Share { seq, repo, confirm } => {
+            let slug = resolve_github_repo(&ctx.cwd, repo.as_deref())?;
+            if let Some(hash) = &confirm {
+                papertiger_core::validate_sha256(hash)?;
+            }
+            let path = ctx.resolve().db_path;
+            let store = Store::open_read_only(&path)?;
+            store.public_draft_for(seq, &slug)?;
+            let info = gh.repository(&slug)?;
+            if !info.key.full_name.eq_ignore_ascii_case(&slug) {
+                return Err(PtError::conflict("destination changed"));
+            }
+            let dest = papertiger_core::Destination {
+                repo: info.key,
+                visibility: info.visibility,
+            };
+            Ok(Outcome::Share(if let Some(hash) = confirm {
+                Store::open_read_write(path)?.enqueue_publication(
+                    &ctx.session,
+                    seq,
+                    &dest,
+                    &hash,
+                )?
+            } else {
+                store.preview_publication(seq, &dest)?
+            }))
+        }
+        Command::Swoop(req) => Ok(Outcome::Swoop(Box::new(papertiger_github::swoop(
+            gh, &req,
+        )?))),
+        Command::Intake(req) => Ok(Outcome::Intake(Box::new(intake(
+            gh,
+            &ctx.session,
+            &ctx.resolve().db_path,
+            &req,
+        )?))),
+        Command::Sync { repo, apply } => {
+            let slug = resolve_github_repo(&ctx.cwd, repo.as_deref())?;
+            let mut store = Store::open_read_write(ctx.resolve().db_path)?;
+            Ok(Outcome::Sync(match apply {
+                Some(digest) => papertiger_github::apply_publication(
+                    &mut store,
+                    &ctx.session,
+                    gh,
+                    &slug,
+                    &digest,
+                )?,
+                None => sync_repository(&mut store, &ctx.session, gh, &slug)?,
+            }))
+        }
+        _ => Err(PtError::invalid("expected GitHub command")),
     }
-    detect_github_repo(cwd).ok_or_else(|| {
-        PtError::invalid("could not infer GitHub 'owner/repo' from git origin remote")
-            .with_hint("pass `--repo owner/repo` explicitly")
-    })
 }
 
 pub fn execute(ctx: &AppContext, cmd: Command) -> PtResult<Outcome> {
@@ -409,9 +520,24 @@ pub fn execute(ctx: &AppContext, cmd: Command) -> PtResult<Outcome> {
         Command::RouteClear => {
             return Ok(Outcome::Route(route_clear(&ctx.cwd)?));
         }
-        Command::Init => {
+        Command::Init | Command::InitBackedUp { .. } => {
             let res = ctx.resolve();
-            let (_store, outcome) = Store::init(&res.db_path)?;
+            if !res.exists
+                && matches!(
+                    res.source,
+                    papertiger_git::AuthoritySource::GitCommonRoute
+                        | papertiger_git::AuthoritySource::LinkedWorktreeMainTree
+                )
+            {
+                return Err(PtError::authority_missing(
+                    "missing canonical authority; restore it before continuing",
+                ));
+            }
+            let (_store, outcome) = if let Command::InitBackedUp { dest } = cmd {
+                Store::init_with_backup(&res.db_path, &dest)?
+            } else {
+                Store::init(&res.db_path)?
+            };
             return Ok(Outcome::Init {
                 db_path: res.db_path.display().to_string(),
                 outcome,
@@ -510,30 +636,31 @@ pub fn execute(ctx: &AppContext, cmd: Command) -> PtResult<Outcome> {
                 store.list_work_conflicts(include_resolved)?,
             ))
         }
-        Command::PublicBrief { seq, repo } => {
-            let store = Store::open_read_only(&res.db_path)?;
-            let contract = store.build_contract_from_task(seq)?;
-            let repo_slug = repo
-                .or_else(|| detect_github_repo(&ctx.cwd))
-                .unwrap_or_else(|| repository_name(&ctx.cwd));
-            let base_commit = current_head(&ctx.cwd);
-            let detail = store.show(seq, 1)?;
-            let brief = render_public_brief(
-                &contract,
-                &repo_slug,
-                base_commit.as_deref(),
-                detail.work_url.as_deref(),
-                &[],
-            )?;
-            Ok(Outcome::PublicBrief(brief))
+        Command::Public { seq, edit } => Ok(Outcome::Public(Box::new(if let Some(edit) = edit {
+            Store::open_read_write(&res.db_path)?.edit_public(&ctx.session, seq, &edit)?
+        } else {
+            Store::open_read_only(&res.db_path)?.public_draft(seq)?
+        }))),
+        Command::PublicBrief(_) => {
+            execute_github(ctx, cmd, &GhCliTransport::<ProcessGh>::default())
         }
         Command::Audit { deep } => {
             let store = Store::open_read_only(&res.db_path)?;
             Ok(Outcome::Audit(store.audit(deep)?))
         }
-        Command::Backup { dest } => {
-            let store = Store::open_read_only(&res.db_path)?;
-            Ok(Outcome::Backup(store.backup(&dest)?))
+        Command::Backup { dest } => Ok(Outcome::Backup(Store::backup_existing(
+            &res.db_path,
+            &dest,
+        )?)),
+        Command::RecoverSync => {
+            let count = Store::open_read_write(&res.db_path)?.recover_sync()?;
+            Ok(Outcome::Sync(SyncReport {
+                repository: "local recovery".into(),
+                warnings: vec![format!(
+                    "{count} operations held; refresh and review before publication. No network used."
+                )],
+                ..Default::default()
+            }))
         }
         Command::Export { out } => {
             let store = Store::open_read_only(&res.db_path)?;
@@ -948,39 +1075,11 @@ pub fn execute(ctx: &AppContext, cmd: Command) -> PtResult<Outcome> {
                 },
             )?))
         }
-        Command::Share { seq, repo, dry_run } => {
-            let repo_slug = resolve_github_repo(&ctx.cwd, repo.as_deref())?;
-            let mut store = Store::open_read_write(&res.db_path)?;
-            Ok(Outcome::Share(share_subtree(
-                &mut store,
-                &ctx.session,
-                seq,
-                &repo_slug,
-                dry_run,
-            )?))
-        }
-        Command::Sync { repo } => {
-            let repo_slug = resolve_github_repo(&ctx.cwd, repo.as_deref())?;
-            let mut store = Store::open_read_write(&res.db_path)?;
-            let transport = GhCliTransport;
-            Ok(Outcome::Sync(sync_repository(
-                &mut store,
-                &ctx.session,
-                &transport,
-                &repo_slug,
-            )?))
-        }
-        Command::ResolveConflict {
-            conflict_id,
-            resolution,
-        } => {
-            let mut store = Store::open_read_write(&res.db_path)?;
-            Ok(Outcome::ConflictResolved(store.resolve_work_conflict(
-                &ctx.session,
-                &conflict_id,
-                &resolution,
-            )?))
-        }
+        Command::ResolveConflict(_)
+        | Command::Share { .. }
+        | Command::Sync { .. }
+        | Command::Intake(_)
+        | Command::Swoop(_) => execute_github(ctx, cmd, &GhCliTransport::<ProcessGh>::default()),
         Command::Import { path } => {
             let text = std::fs::read_to_string(&path)?;
             let data: serde_json::Value = serde_json::from_str(&text)?;
@@ -996,6 +1095,7 @@ pub fn execute(ctx: &AppContext, cmd: Command) -> PtResult<Outcome> {
             )?))
         }
         Command::Init
+        | Command::InitBackedUp { .. }
         | Command::RouteShow
         | Command::RouteSet { .. }
         | Command::RouteClear

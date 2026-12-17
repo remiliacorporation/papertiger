@@ -2,8 +2,11 @@
 
 pub mod digest;
 pub mod error;
+mod issue_body;
 pub mod model;
 pub mod privacy;
+pub mod remote;
+pub use remote::*;
 pub mod time;
 pub mod tokenizer;
 pub mod work;
@@ -13,6 +16,7 @@ mod tests;
 
 pub use digest::{Sha256, chain_commitment, hash_file_sha256, sha256_hex, validate_sha256};
 pub use error::{ErrorCode, PtError, PtResult};
+pub use issue_body::{BodyAnalysis, BodyDialect, DoneCheck, parse_issue_body};
 pub use model::*;
 pub use privacy::{Leak, LeakClass, find_leak, require_leak_free};
 pub use time::{
@@ -21,7 +25,15 @@ pub use time::{
 };
 pub use tokenizer::{QueryClass, classify_query, levenshtein_bounded, tokenize_engineering};
 pub use work::{
-    AcceptanceCriterion, ParsedGitHubIssue, ReconcileOutcome, VerificationSpec, WorkBinding,
-    WorkConflict, WorkContract, WorkObservation, WorkRevision, parse_github_markdown,
-    reconcile_three_way, render_github_markdown, render_public_brief,
+    AcceptanceCriterion, BodyMode, ConflictKind, FieldConflict, FieldValue, IdentityState,
+    ParsedGitHubIssue, ReconcileOutcome, Resolution, ResolveRequest, VerificationSpec, WorkBinding,
+    WorkConflict, WorkContract, WorkField, WorkObservation, WorkRevision, parse_github_markdown,
+    reconcile_three_way, render_github_markdown,
 };
+mod publication;
+pub use publication::*;
+
+mod worker;
+pub use worker::*;
+mod delivery;
+pub use delivery::*;

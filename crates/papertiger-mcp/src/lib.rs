@@ -116,6 +116,26 @@ fn handle_initialize(params: &Value) -> Value {
     })
 }
 
+fn sync_properties() -> Value {
+    let mut props = json!({"action":{"type":"string","enum":["sync","conflicts","intake","swoop","public","share","resolve","public-brief"],"default":"sync"},"state":{"type":"string","enum":["open","closed","all"]},"required":{"type":"array","items":{"type":"string"}}});
+    for (ty, keys) in [
+        (
+            "string",
+            "id ref base branch policy conflict_id resolution rev repo issue attach parent plan kind confirm since operation",
+        ),
+        (
+            "boolean",
+            "refresh patch_only revoke dry_run recover create scan adopt_plain apply",
+        ),
+        ("object", "instructions value fields snapshot"),
+    ] {
+        for key in keys.split_whitespace() {
+            props[key] = json!({"type":ty});
+        }
+    }
+    props
+}
+
 fn handle_tools_list() -> Value {
     json!({
         "tools": [
@@ -234,15 +254,10 @@ fn handle_tools_list() -> Value {
             },
             {
                 "name": "pt_sync",
-                "description": "Sync shared work contracts with GitHub Issues/PRs, or list open conflicts (`action=conflicts`).",
+                "description": "Pull GitHub observations only (default) or list local conflicts. Swoop scans PRs read-only. Intake observes issues; confirm a single preview to admit. Local recover revokes approvals; Public edits stay local. Share previews via GET; confirmation queues only. Explicit sync with apply:true and confirm:PLAN_SHA256 delivers just that approval. Recover an uncertain create via intake with attach and operation, then confirm the snapshot.",
                 "inputSchema": {
                     "type": "object",
-                    "properties": {
-                        "action": { "type": "string", "enum": ["sync", "share", "conflicts"] },
-                        "id": { "type": "string" },
-                        "repo": { "type": "string" },
-                        "dry_run": { "type": "boolean" }
-                    }
+                    "properties": sync_properties(),"additionalProperties":false
                 }
             }
         ]
@@ -391,26 +406,7 @@ fn dispatch_tool(ctx: &AppContext, name: &str, args: &Value) -> PtResult<String>
                 request_id: str_arg(args, "request_id"),
             }
         }
-        "pt_sync" => {
-            let action = str_arg(args, "action").unwrap_or_else(|| "sync".into());
-            match action.as_str() {
-                "conflicts" => Command::Conflicts {
-                    include_resolved: false,
-                },
-                "share" => {
-                    let id = str_arg(args, "id")
-                        .ok_or_else(|| PtError::invalid("pt_sync action='share' requires 'id'"))?;
-                    Command::Share {
-                        seq: parse_task_selector(&id)?,
-                        repo: str_arg(args, "repo"),
-                        dry_run: bool_arg(args, "dry_run").unwrap_or(false),
-                    }
-                }
-                _ => Command::Sync {
-                    repo: str_arg(args, "repo"),
-                },
-            }
-        }
+        "pt_sync" => sync_command(args)?,
         other => {
             return Err(PtError::invalid(format!("unknown MCP tool '{other}'")));
         }
@@ -525,4 +521,245 @@ fn str_list_arg(args: &Value, key: &str) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+fn sync_command(args: &Value) -> PtResult<Command> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Args {
+        #[serde(default)]
+        action: Action,
+        repo: Option<String>,
+        id: Option<String>,
+        #[serde(rename = "ref")]
+        branch: Option<String>,
+        base: Option<String>,
+        #[serde(rename = "branch")]
+        work_branch: Option<String>,
+        patch_only: Option<bool>,
+        policy: Option<papertiger_core::WorkerPolicy>,
+        instructions: Option<papertiger_core::WorkerInstructions>,
+        refresh: Option<bool>,
+        conflict_id: Option<String>,
+        resolution: Option<String>,
+        value: Option<Value>,
+        fields: Option<papertiger_core::PublicEdit>,
+        revoke: Option<bool>,
+        rev: Option<String>,
+        dry_run: Option<bool>,
+        recover: Option<bool>,
+        apply: Option<bool>,
+        operation: Option<String>,
+        issue: Option<String>,
+        attach: Option<String>,
+        parent: Option<String>,
+        plan: Option<String>,
+        kind: Option<String>,
+        create: Option<bool>,
+        scan: Option<bool>,
+        state: Option<String>,
+        confirm: Option<String>,
+        adopt_plain: Option<bool>,
+        since: Option<String>,
+        required: Option<Vec<String>>,
+        snapshot: Option<Value>,
+    }
+    #[derive(Default, serde::Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum Action {
+        #[default]
+        Sync,
+        Conflicts,
+        Intake,
+        Swoop,
+        Public,
+        Share,
+        Resolve,
+        #[serde(rename = "public-brief")]
+        PublicBrief,
+    }
+    let bad = || PtError::invalid("invalid or unexpected pt_sync arguments");
+    let map = args.as_object().ok_or_else(bad)?;
+    if map.values().any(Value::is_null) {
+        return Err(bad());
+    }
+    let a: Args = serde_json::from_value(args.clone()).map_err(|_| bad())?;
+    match a.action {
+        Action::PublicBrief
+            if a.refresh == Some(true)
+                && map.keys().all(|k| {
+                    matches!(
+                        k.as_str(),
+                        "action"
+                            | "id"
+                            | "repo"
+                            | "ref"
+                            | "base"
+                            | "branch"
+                            | "patch_only"
+                            | "policy"
+                            | "instructions"
+                            | "refresh"
+                    )
+                }) =>
+        {
+            let mut instructions = a.instructions.unwrap_or_default();
+            if let Some(wb) = a.work_branch {
+                papertiger_core::validate_branch(&wb)?;
+                instructions.branch = Some(wb);
+            }
+            if a.patch_only == Some(true) {
+                instructions.allow_draft = Some(false);
+            }
+            if let Some(p) = a.policy {
+                instructions.policy = Some(p);
+            }
+            if let Some(ref b) = a.branch {
+                instructions.validate(b)?;
+            }
+            Ok(Command::PublicBrief(Box::new(
+                papertiger_core::BriefRequest {
+                    seq: parse_task_selector(&a.id.ok_or_else(bad)?)?,
+                    repo: a.repo,
+                    base: a.base,
+                    branch: a.branch,
+                    instructions,
+                    refresh: true,
+                },
+            )))
+        }
+        Action::Resolve
+            if map.keys().all(|k| {
+                matches!(
+                    k.as_str(),
+                    "action" | "conflict_id" | "resolution" | "rev" | "value"
+                )
+            }) =>
+        {
+            Ok(Command::ResolveConflict(Box::new(
+                papertiger_core::ResolveRequest::parse(
+                    a.conflict_id.ok_or_else(bad)?,
+                    a.rev.ok_or_else(bad)?,
+                    &a.resolution.ok_or_else(bad)?,
+                    a.value,
+                )?,
+            )))
+        }
+        Action::Share
+            if map.keys().all(|k| {
+                matches!(k.as_str(), "action" | "id" | "repo" | "dry_run" | "confirm")
+            }) =>
+        {
+            if a.dry_run.is_some() && a.confirm.is_some() {
+                return Err(bad());
+            }
+            Ok(Command::Share {
+                seq: parse_task_selector(&a.id.ok_or_else(bad)?)?,
+                repo: a.repo,
+                confirm: a
+                    .confirm
+                    .as_deref()
+                    .map(papertiger_core::validate_sha256)
+                    .transpose()?,
+            })
+        }
+        Action::Public
+            if map
+                .keys()
+                .all(|k| matches!(k.as_str(), "action" | "id" | "fields" | "rev" | "revoke")) =>
+        {
+            let mut e = a.fields.unwrap_or_default();
+            if e.revoke || e.rev.is_some() {
+                return Err(bad());
+            }
+            e.revoke = a.revoke.unwrap_or(false);
+            e.rev = a.rev;
+            Ok(Command::Public {
+                seq: parse_task_selector(&a.id.ok_or_else(bad)?)?,
+                edit: (e != Default::default()).then(|| Box::new(e)),
+            })
+        }
+        Action::Conflicts if map.keys().all(|k| k == "action") => Ok(Command::Conflicts {
+            include_resolved: false,
+        }),
+        Action::Sync
+            if map.keys().all(|k| {
+                matches!(
+                    k.as_str(),
+                    "action" | "repo" | "recover" | "apply" | "confirm"
+                )
+            }) =>
+        {
+            if a.recover == Some(true) {
+                if a.repo.is_some() || a.apply.is_some() || a.confirm.is_some() {
+                    return Err(bad());
+                }
+                Ok(Command::RecoverSync)
+            } else {
+                if a.apply.is_some() && (a.recover.is_some() || !map.contains_key("action")) {
+                    return Err(bad());
+                }
+                Command::github_sync(a.repo, a.apply.unwrap_or(false), a.confirm)
+            }
+        }
+        Action::Swoop
+            if map.keys().all(|k| {
+                matches!(
+                    k.as_str(),
+                    "action" | "repo" | "since" | "required" | "snapshot"
+                )
+            }) =>
+        {
+            let req = papertiger_ops::SwoopRequest {
+                repo: a.repo.ok_or_else(bad)?,
+                since: a.since,
+                required: a.required.unwrap_or_default(),
+                snapshot: a.snapshot,
+            };
+            req.validate()?;
+            Ok(Command::Swoop(Box::new(req)))
+        }
+        Action::Intake
+            if map.keys().all(|k| {
+                matches!(
+                    k.as_str(),
+                    "action"
+                        | "repo"
+                        | "issue"
+                        | "attach"
+                        | "parent"
+                        | "plan"
+                        | "kind"
+                        | "create"
+                        | "scan"
+                        | "state"
+                        | "confirm"
+                        | "adopt_plain"
+                        | "operation"
+                )
+            }) =>
+        {
+            let req = papertiger_ops::IntakeRequest {
+                repo: a.repo,
+                issue: a.issue,
+                scan: a.scan.unwrap_or(false),
+                state: a.state,
+                create: a.create.unwrap_or(false),
+                plan: a.plan,
+                kind: a
+                    .kind
+                    .as_deref()
+                    .map(TaskKind::parse_assignable)
+                    .transpose()?,
+                parent: a.parent.as_deref().map(parse_task_selector).transpose()?,
+                attach: a.attach.as_deref().map(parse_task_selector).transpose()?,
+                confirm: a.confirm,
+                adopt_plain: a.adopt_plain.unwrap_or(false),
+                operation: a.operation,
+            };
+            req.validate()?;
+            Ok(Command::Intake(Box::new(req)))
+        }
+        _ => Err(bad()),
+    }
 }

@@ -40,6 +40,9 @@ pub const GUARDED_TABLES: &[&str] = &[
     "work_conflicts",
     "sync_outbox",
     "mutation_requests",
+    "work_legacy",
+    "sync_drainer",
+    "sync_attempts",
 ];
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -62,7 +65,9 @@ impl GuardDrift {
     }
 }
 
-fn canonical_triggers() -> Vec<(String, String)> {
+const V15_TABLE_COUNT: usize = 21;
+
+fn canonical_triggers(tables: &[&str]) -> Vec<(String, String)> {
     let mut specs = Vec::with_capacity(GUARDED_TABLES.len() * 3 + 6);
 
     // Append-only history guards
@@ -84,7 +89,7 @@ fn canonical_triggers() -> Vec<(String, String)> {
     ));
 
     // Public API admission triggers across all authoritative tables
-    for &table in GUARDED_TABLES {
+    for &table in tables {
         for (op_key, op_sql) in [
             ("insert", "INSERT"),
             ("update", "UPDATE"),
@@ -117,6 +122,13 @@ pub fn admit_connection(conn: &Connection) -> PtResult<()> {
 
 /// Install or refresh all canonical write-guard triggers and the `canonical_events` view.
 pub fn install(conn: &Connection) -> PtResult<()> {
+    install_for(conn, GUARDED_TABLES)
+}
+#[cfg(test)]
+pub(crate) fn install_v15(conn: &Connection) -> PtResult<()> {
+    install_for(conn, &GUARDED_TABLES[..V15_TABLE_COUNT])
+}
+fn install_for(conn: &Connection, tables: &[&str]) -> PtResult<()> {
     // Drop existing triggers (including legacy v14 triggers) cleanly
     let existing: Vec<String> = {
         let mut stmt = conn
@@ -138,7 +150,7 @@ pub fn install(conn: &Connection) -> PtResult<()> {
     ))
     .map_err(map_sql_err)?;
 
-    for (_, sql) in canonical_triggers() {
+    for (_, sql) in canonical_triggers(tables) {
         conn.execute_batch(&format!("{sql};"))
             .map_err(map_sql_err)?;
     }
@@ -147,6 +159,12 @@ pub fn install(conn: &Connection) -> PtResult<()> {
 
 /// Single-query verification of all canonical triggers, foreign triggers, and `canonical_events` view.
 pub fn check_drift(conn: &Connection) -> PtResult<GuardDrift> {
+    check_for(conn, GUARDED_TABLES)
+}
+pub(crate) fn check_v15(conn: &Connection) -> PtResult<GuardDrift> {
+    check_for(conn, &GUARDED_TABLES[..V15_TABLE_COUNT])
+}
+fn check_for(conn: &Connection, tables: &[&str]) -> PtResult<GuardDrift> {
     let mut observed_triggers = BTreeMap::<String, String>::new();
     let mut observed_view: Option<String> = None;
 
@@ -169,7 +187,7 @@ pub fn check_drift(conn: &Connection) -> PtResult<GuardDrift> {
         }
     }
 
-    let expected = canonical_triggers();
+    let expected = canonical_triggers(tables);
     let expected_names: BTreeSet<&str> = expected.iter().map(|(n, _)| n.as_str()).collect();
     let mut drift = GuardDrift::default();
 

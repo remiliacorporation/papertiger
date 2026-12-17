@@ -66,6 +66,17 @@ fn mcp_initialize_tools_and_resources_work_end_to_end() {
         serde_json::from_str(&handle_raw_message(&ctx, &list_req).unwrap()).unwrap();
     assert_eq!(list_res["result"]["tools"].as_array().unwrap().len(), 9);
 
+    let sync = list_res["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "pt_sync")
+        .unwrap();
+    assert_eq!(
+        sync["inputSchema"]["properties"]["recover"]["type"],
+        "boolean"
+    );
+
     // 4. Create -> Claim -> Note -> Finish via stdio loop
     let script = [
         json!({
@@ -107,4 +118,66 @@ fn mcp_initialize_tools_and_resources_work_end_to_end() {
     assert_eq!(lines[3]["result"]["isError"], false);
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pt_sync_rejects_unknown_action_bad_types_and_implicit_approval() {
+    let (ctx, dir) = temp_ctx("pull");
+    for args in [
+        json!({"action":"typo"}),
+        json!({"action":0}),
+        json!({"repo":null}),
+        json!({"apply":true}),
+        json!({"dry_run":false}),
+        json!({"action":"share","id":"1"}),
+    ] {
+        assert!(crate::dispatch_tool(&ctx, "pt_sync", &args).is_err());
+    }
+    let result = crate::dispatch_tool(&ctx, "pt_sync", &json!({"repo":"org/repo"})).unwrap();
+    assert!(result.contains("Pull only"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn intake_requires_one_explicit_target_and_typed_confirmation() {
+    use crate::sync_command;
+    for args in [
+        json!({"action":"intake","issue":"org/repo#0"}),
+        json!({"action":"intake","issue":"org/repo#1","confirm":true}),
+        json!({"action":"intake","repo":"org/repo","scan":true,"attach":"1"}),
+        json!({"action":"sync","issue":"org/repo#1"}),
+        json!({"action":"intake","issue":"org/repo#1","create":true}),
+    ] {
+        assert!(sync_command(&args).is_err());
+    }
+    let cmd=sync_command(&json!({"action":"intake","issue":"org/repo#42","create":true,"plan":"main","kind":"feature"})).unwrap();
+    assert!(matches!(cmd,Command::Intake(req) if req.confirm.is_none() && req.create));
+}
+#[test]
+fn sync_delivery_requires_explicit_action_switch_and_digest() {
+    let hash = "a".repeat(64);
+    let op = papertiger_core::new_uuid_v7();
+    for args in [
+        json!({"action":"sync","apply":false,"confirm":hash}),
+        json!({"action":"sync","apply":true}),
+        json!({"action":"sync","confirm":hash}),
+        json!({"apply":true,"confirm":hash}),
+        json!({"action":"sync","apply":"true","confirm":hash}),
+        json!({"action":"sync","recover":true,"apply":true,"confirm":hash}),
+        json!({"action":"share","apply":true,"confirm":hash,"id":"1"}),
+        json!({"action":"intake","issue":"org/repo#1","operation":op}),
+        json!({"action":"intake","issue":"org/repo#1","attach":"1","operation":op,"adopt_plain":true}),
+    ] {
+        assert!(crate::sync_command(&args).is_err(), "{args}");
+    }
+    assert!(
+        matches!(crate::sync_command(&json!({"action":"sync","repo":"org/repo","apply":true,"confirm":hash})).unwrap(),Command::Sync{apply:Some(v),..} if v==hash)
+    );
+    assert!(
+        matches!(crate::sync_command(&json!({"action":"intake","issue":"org/repo#1","operation":op,"attach":"1"})).unwrap(),Command::Intake(r) if r.operation.as_ref()==Some(&op))
+    );
+    assert!(matches!(
+        crate::sync_command(&json!({})).unwrap(),
+        Command::Sync { apply: None, .. }
+    ));
 }

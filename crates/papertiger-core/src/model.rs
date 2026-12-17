@@ -8,7 +8,7 @@ use crate::error::{PtError, PtResult};
 
 pub const AUTHORITY_IDENTITY_KEY: &str = "authority";
 pub const AUTHORITY_IDENTITY: &str = "papertiger.planner";
-pub const SCHEMA_VERSION: i64 = 15;
+pub const SCHEMA_VERSION: i64 = 16;
 pub const MAX_TAG_LEN: usize = 64;
 pub const MAX_TITLE_LEN: usize = 300;
 
@@ -714,6 +714,8 @@ pub struct TaskDetail {
     pub recent_events: Vec<EventRecord>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub work_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub work_urls: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub open_conflicts: Vec<String>,
 }

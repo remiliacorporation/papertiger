@@ -8,6 +8,7 @@ use papertiger_core::{PtError, PtResult};
 
 fn run_git(repo_dir: &Path, args: &[&str]) -> PtResult<String> {
     let output = Command::new("git")
+        .env("GIT_NO_LAZY_FETCH", "1")
         .arg("-C")
         .arg(repo_dir)
         .args(args)
@@ -86,6 +87,7 @@ pub fn commit_exists(repo_dir: &Path, oid: &str) -> Option<bool> {
         return Some(false);
     }
     let output = Command::new("git")
+        .env("GIT_NO_LAZY_FETCH", "1")
         .arg("-C")
         .arg(repo_dir)
         .args(["cat-file", "-e", &format!("{clean}^{{commit}}")])

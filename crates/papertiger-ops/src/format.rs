@@ -36,7 +36,7 @@ fn render_json(outcome: &Outcome) -> String {
                     "session": d.task.claim_session,
                 })
             });
-            let v = serde_json::json!({
+            let mut v = serde_json::json!({
                 "schema": "papertiger.task_context.v9",
                 "task": d.task,
                 "parent": d.parent_ref,
@@ -56,6 +56,9 @@ fn render_json(outcome: &Outcome) -> String {
                 "work_url": d.work_url,
                 "open_conflicts": d.open_conflicts,
             });
+            if !d.work_urls.is_empty() {
+                v["work_urls"] = serde_json::json!(d.work_urls);
+            }
             serde_json::to_string(&v).unwrap_or_else(|_| "{}".into())
         }
         Outcome::List(p) => {
@@ -156,19 +159,30 @@ fn render_agent(outcome: &Outcome) -> String {
     match outcome {
         Outcome::Init { db_path, outcome } => match outcome {
             InitOutcome::Created => {
-                let _ = writeln!(out, "created {db_path} (v15)");
+                let _ = writeln!(
+                    out,
+                    "created {db_path} (v{})",
+                    papertiger_core::SCHEMA_VERSION
+                );
             }
             InitOutcome::Current => {
-                let _ = writeln!(out, "current {db_path} (v15)");
+                let _ = writeln!(
+                    out,
+                    "current {db_path} (v{})",
+                    papertiger_core::SCHEMA_VERSION
+                );
             }
             InitOutcome::Migrated {
                 from,
                 to,
                 archived_mise_rows,
+                archived_work_rows,
+                backup,
             } => {
                 let _ = writeln!(
                     out,
-                    "migrated {db_path} v{from}->v{to} (archived_mise={archived_mise_rows})"
+                    "migrated {db_path} v{from}->v{to} (archived_mise={archived_mise_rows}, archived_work={archived_work_rows}) backup {} sha256:{}",
+                    backup.destination, backup.sha256
                 );
             }
         },
@@ -333,7 +347,7 @@ fn render_agent(outcome: &Outcome) -> String {
                     .collect();
                 let _ = writeln!(out, "commits: {}", shas.join(", "));
             }
-            if let Some(ref url) = d.work_url {
+            for url in &d.work_urls {
                 let _ = writeln!(out, "remote: {url}");
             }
             if !d.open_conflicts.is_empty() {
@@ -509,33 +523,231 @@ fn render_agent(outcome: &Outcome) -> String {
                 );
             }
         }
-        Outcome::Share(s) => {
-            let mode = if s.dry_run { "dry-run " } else { "" };
+        Outcome::Swoop(report) => {
             let _ = writeln!(
                 out,
-                "{mode}share {} -> {} shared, {} private skipped, {} ops queued",
-                s.repository,
-                s.shared.len(),
-                s.skipped_private.len(),
-                s.enqueued_ops
+                "{} since {} | {}..{} | {} GET requests (non-atomic)",
+                report.repository.key.full_name,
+                report.since,
+                report.started_at,
+                report.ended_at,
+                report.requests
             );
-            for item in &s.shared {
-                let _ = writeln!(out, "  [{}] {} {}", item.action, item.handle, item.title);
+            for m in &report.members {
+                let p = &m.detail.pull;
+                let _ = writeln!(
+                    out,
+                    "{} {} {:?} by {:?} base={:?} head={} merge={:?} checks={:?} receipt={} overlap_unknown={} -> {}",
+                    p.url,
+                    m.state,
+                    p.title,
+                    p.author,
+                    p.base.name,
+                    p.head.sha,
+                    m.detail.merge_oid,
+                    m.checks.verdict,
+                    m.receipt,
+                    m.overlap_unknown,
+                    m.next_action
+                );
+                for (issue, source) in &m.links {
+                    let _ = writeln!(out, "  {issue} ({source})");
+                }
+                for owner in &m.owners {
+                    let _ = writeln!(
+                        out,
+                        "  owner candidate {:?}: {:?}",
+                        owner.login, owner.source
+                    );
+                }
+                for run in &m.checks.evidence.runs {
+                    let _ = writeln!(
+                        out,
+                        "  {:?} app={:?} {:?} {:?} {:?}",
+                        run.context, run.app_id, run.verdict, run.at, run.url
+                    );
+                }
+                for gap in &m.gaps {
+                    let _ = writeln!(out, "  gap: {gap:?}");
+                }
+            }
+            for c in &report.clusters {
+                let noise = if c.noise_paths.is_empty() {
+                    String::new()
+                } else {
+                    format!(" noise={:?}", c.noise_paths)
+                };
+                let _ = writeln!(
+                    out,
+                    "compare {:?}: {:?} paths={:?}{noise} candidate_supersession={}",
+                    c.members, c.why, c.paths, c.candidate_supersession
+                );
+            }
+            if let Some(total) = report.queued_runs_total
+                && total > 0
+            {
+                let _ = writeln!(out, "queued_runs: {total}");
+                for run in report.queued_runs.iter().take(10) {
+                    let _ = writeln!(
+                        out,
+                        "  queued #{} {:?} branch={:?} since={} {:?}",
+                        run.run_number, run.name, run.branch, run.created_at, run.url
+                    );
+                }
+            }
+            for gap in &report.gaps {
+                let _ = writeln!(out, "gap: {gap:?}");
+            }
+        }
+        Outcome::PublicBrief(b) => out.push_str(&b.markdown),
+        Outcome::Public(d) => {
+            let _ = writeln!(
+                out,
+                "{} revision={}\n{}\n{}",
+                d.state, d.revision, d.title, d.body
+            );
+        }
+        Outcome::Share(p) => {
+            use papertiger_core::PlannedOp::*;
+            let _ = writeln!(
+                out,
+                "{} id={} visibility={} excluded={} queued={}",
+                p.destination.repo.full_name,
+                p.destination.repo.id,
+                p.destination.visibility,
+                p.excluded,
+                p.queued
+            );
+            for a in &p.actions {
+                match a {
+                    CreateIssue { slot, title, body } => {
+                        let _ = writeln!(out, "create {slot}: {title}\n{body}");
+                    }
+                    Existing {
+                        slot,
+                        url,
+                        manual_change,
+                        title,
+                        body,
+                    } => {
+                        let _ = writeln!(
+                            out,
+                            "existing {slot} {url} manual_change={manual_change}: {title}\n{body}"
+                        );
+                    }
+                    LinkSubIssue { parent, child } => {
+                        let _ = writeln!(out, "link {parent} -> child {child}");
+                    }
+                    AddBlockedBy { issue, blocker } => {
+                        let _ = writeln!(out, "{issue} blocked by {blocker}");
+                    }
+                }
+            }
+            let _ = writeln!(out, "plan {} (no sends)", p.digest);
+        }
+        Outcome::Intake(report) => {
+            for key in &report.issues {
+                let _ = writeln!(
+                    out,
+                    "{} (repo {}, issue {})",
+                    key.url, key.repository.id, key.id
+                );
+            }
+            if let Some(title) = &report.title {
+                let _ = writeln!(out, "{title:?} {:?}", report.dialect);
+            }
+            if let Some(graph) = &report.graph {
+                for n in graph.nodes.values() {
+                    let _ = writeln!(
+                        out,
+                        "{} {:?} blockers={} children={} gaps={:?}",
+                        n.key.url,
+                        n.settlement,
+                        n.blockers.len(),
+                        n.children.len(),
+                        n.gaps
+                    );
+                }
+                for key in graph.frontier.values() {
+                    let _ = writeln!(out, "unknown: {}", key.url);
+                }
+            }
+            if let Some(op) = &report.operation {
+                let _ = writeln!(
+                    out,
+                    "recover operation {op} by explicit identity; differences remain held for review"
+                );
+            }
+            if let Some(raw) = &report.raw_digest {
+                let _ = writeln!(out, "body sha256:{raw}");
+            }
+            if let Some(digest) = &report.snapshot_digest {
+                let _ = writeln!(out, "snapshot {digest}");
+            }
+            if let Some(receipt) = &report.admission {
+                let _ = writeln!(
+                    out,
+                    "bound task {} (existing={})",
+                    receipt.seq, receipt.existing
+                );
+            } else if let Some(target) = &report.target {
+                let _ = writeln!(
+                    out,
+                    "preview {target:?}; adopt_plain={}; rerun with --confirm <snapshot> to admit",
+                    report.adopt_plain
+                );
+            } else {
+                out.push_str("Observation only; no local changes.\n");
             }
         }
         Outcome::Sync(s) => {
-            let _ = writeln!(
-                out,
-                "sync {}: created={} updated={} linked={} merged={} imported={} conflicts={} obs={}",
-                s.repository,
-                s.created_issues,
-                s.updated_issues,
-                s.linked_relations,
-                s.merged_from_remote,
-                s.imported_subtasks,
-                s.conflicts_detected,
-                s.observations_updated
-            );
+            if let Some(hash) = &s.applying {
+                let _ = writeln!(
+                    out,
+                    "apply {} plan {}: created={} confirmed_existing={} confirmed_links={} uncertain={} received={} blocked={} deferred={} quarantined={}",
+                    s.repository,
+                    hash,
+                    s.created,
+                    s.confirmed_existing,
+                    s.confirmed_links,
+                    s.uncertain,
+                    s.received,
+                    s.blocked,
+                    s.deferred,
+                    s.quarantined
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "pull {}: conflicts={} obs={}",
+                    s.repository, s.conflicts_detected, s.observations_updated
+                );
+            }
+            for row in &s.operations {
+                let _ = writeln!(
+                    out,
+                    "  {} {:?} {:?} attempts={} plan={} ordinal={}",
+                    row.operation_id,
+                    row.kind,
+                    row.state,
+                    row.attempts,
+                    row.plan_digest,
+                    row.ordinal
+                );
+                if let Some(reason) = &row.reason {
+                    let _ = writeln!(out, "    {reason:?}");
+                }
+                if let Some(hint) = &row.recovery {
+                    let _ = writeln!(out, "    {hint}");
+                }
+            }
+            for key in &s.candidates {
+                let _ = writeln!(
+                    out,
+                    "  unverified candidate {} (issue ID {})",
+                    key.url, key.id
+                );
+            }
             for w in &s.warnings {
                 let _ = writeln!(out, "  warn: {w}");
             }
@@ -545,25 +757,13 @@ fn render_agent(outcome: &Outcome) -> String {
                 let _ = writeln!(out, "no conflicts");
             }
             for c in cs {
-                let res = c.resolution.as_deref().unwrap_or("open");
+                let res = c.status.as_str();
                 let _ = writeln!(
                     out,
-                    "{} [{res}] field={} invalidates_proofs={} local={:?} remote={:?}",
-                    c.conflict_id, c.field, c.invalidates_proofs, c.local_value, c.remote_value
+                    "{} [{res}] field={} invalidates_proofs={} values={:?} rev={:?}",
+                    c.conflict_id, c.field, c.invalidates_proofs, c.kind, c.token
                 );
             }
-        }
-        Outcome::ConflictResolved(c) => {
-            let _ = writeln!(
-                out,
-                "resolved {} ({}) -> {}",
-                c.conflict_id,
-                c.field,
-                c.resolution.as_deref().unwrap_or("resolved")
-            );
-        }
-        Outcome::PublicBrief(md) => {
-            out.push_str(md);
         }
         Outcome::Route(r) => {
             let _ = writeln!(
@@ -593,11 +793,16 @@ fn render_agent(outcome: &Outcome) -> String {
         Outcome::Backup(b) => {
             let _ = writeln!(
                 out,
-                "backup {} ({} B, sha256:{}, @{})",
+                "backup {} ({} B, sha256:{}, @{}, {})",
                 b.destination,
                 b.bytes,
-                &b.sha256[..16],
-                b.head_event_id
+                b.sha256,
+                b.head_event_id,
+                if b.commitment_available {
+                    &b.head_digest
+                } else {
+                    "commitment unavailable"
+                }
             );
         }
         Outcome::Export {

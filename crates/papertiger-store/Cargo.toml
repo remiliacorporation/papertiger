@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 license.workspace = true
-description = "SQLite WAL + FTS5 authority, lossless v14->v15 migrations, O(1) chained commitments, and materialized projections for Papertiger."
+description = "SQLite WAL + FTS5 authority, backed-up v14/v15 to v16 migrations, O(1) chained commitments, and materialized projections for Papertiger."
 
 [dependencies]
 papertiger-core.workspace = true

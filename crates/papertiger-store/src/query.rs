@@ -157,6 +157,8 @@ pub struct AuditReport {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackupReceipt {
+    pub schema_version: i64,
+    pub commitment_available: bool,
     pub destination: String,
     pub bytes: u64,
     pub sha256: String,
@@ -183,21 +185,8 @@ fn hex_encode(bytes: &[u8]) -> String {
 impl Store {
     /// O(1) indexed head event + chained SHA-256 commitment digest.
     pub fn head_commitment(&self) -> PtResult<(i64, String)> {
-        let row: Option<(i64, Vec<u8>)> = self
-            .conn
-            .prepare_cached(
-                "SELECT event_id, digest FROM event_commitments ORDER BY event_id DESC LIMIT 1",
-            )
-            .map_err(map_sql_err)?
-            .query_row([], |r| Ok((r.get(0)?, r.get(1)?)))
-            .optional()
-            .map_err(map_sql_err)?;
-        match row {
-            Some((id, bytes)) => Ok((id, hex_encode(&bytes))),
-            None => Ok((0, "0".repeat(64))),
-        }
+        read_head(&self.conn)
     }
-
     pub fn list_plans(&self) -> PtResult<Vec<Plan>> {
         let mut stmt = self
             .conn
@@ -286,7 +275,9 @@ impl Store {
                      LEFT JOIN tasks pt ON pt.task_id = t.parent_id
                      LEFT JOIN events e ON e.event_id = ts.last_note_id
                      LEFT JOIN task_work_bindings twb ON twb.task_id = t.task_id
-                     LEFT JOIN work_bindings wb ON wb.work_uid = twb.work_uid
+                     LEFT JOIN work_bindings wb ON wb.binding_id = (
+                        SELECT CASE WHEN count(*)=1 THEN max(binding_id) END FROM work_bindings
+                        WHERE work_uid=twb.work_uid AND identity_state='confirmed')
                      WHERE t.status = 'in_progress' AND p.status = 'active'
                        AND (?1 IS NULL OR ts.plan_id = ?1)
                      ORDER BY CASE WHEN ts.claim_session = ?2 THEN 0 ELSE 1 END, ts.priority_rank ASC, ts.seq ASC
@@ -313,7 +304,9 @@ impl Store {
                      LEFT JOIN tasks pt ON pt.task_id = t.parent_id
                      LEFT JOIN events e ON e.event_id = ts.last_note_id
                      LEFT JOIN task_work_bindings twb ON twb.task_id = t.task_id
-                     LEFT JOIN work_bindings wb ON wb.work_uid = twb.work_uid
+                     LEFT JOIN work_bindings wb ON wb.binding_id = (
+                        SELECT CASE WHEN count(*)=1 THEN max(binding_id) END FROM work_bindings
+                        WHERE work_uid=twb.work_uid AND identity_state='confirmed')
                      WHERE t.status = 'proposed' AND ts.readiness = 0 AND p.status = 'active'
                        AND (?1 IS NULL OR ts.plan_id = ?1)
                      ORDER BY ts.priority_rank ASC, ts.immediate_unlocks DESC, ts.seq ASC
@@ -328,7 +321,7 @@ impl Store {
 
         let conflicts: i64 = self
             .conn
-            .prepare_cached("SELECT COUNT(*) FROM work_conflicts WHERE resolution IS NULL")
+            .prepare_cached("SELECT COUNT(*) FROM visible_work_conflicts WHERE resolution IS NULL")
             .map_err(map_sql_err)?
             .query_row([], |r| r.get(0))
             .map_err(map_sql_err)?;
@@ -341,7 +334,7 @@ impl Store {
             mine,
             ready,
             conflicts: conflicts.max(0) as usize,
-            stale_evidence: 0,
+            stale_evidence: self.conn.query_row("SELECT count(*) FROM gates g JOIN work_items w ON w.proof_gate_id=g.gate_id WHERE g.status='open' AND w.proof_epoch>1",[],|r|r.get::<_,i64>(0)).map_err(map_sql_err)? as usize,
         })
     }
 
@@ -358,11 +351,11 @@ impl Store {
                 .conn
                 .prepare(
                     "SELECT t.kind, t.seq, p.slug, t.title, wc.field, wb.remote_url
-                     FROM work_conflicts wc
+                     FROM visible_work_conflicts wc
                      JOIN task_work_bindings twb ON twb.work_uid = wc.work_uid
                      JOIN tasks t ON t.task_id = twb.task_id
                      JOIN plans p ON p.plan_id = t.plan_id
-                     LEFT JOIN work_bindings wb ON wb.work_uid = wc.work_uid
+                     LEFT JOIN work_bindings wb ON wb.binding_id = wc.binding_id AND wb.identity_state='confirmed'
                      WHERE wc.resolution IS NULL AND (?1 IS NULL OR t.plan_id = ?1)
                      ORDER BY wc.detected_at DESC LIMIT 20",
                 )
@@ -400,7 +393,9 @@ impl Store {
                      JOIN task_summary ts ON ts.task_id = t.task_id
                      JOIN plans p ON p.plan_id = t.plan_id
                      LEFT JOIN task_work_bindings twb ON twb.task_id = t.task_id
-                     LEFT JOIN work_bindings wb ON wb.work_uid = twb.work_uid
+                     LEFT JOIN work_bindings wb ON wb.binding_id = (
+                        SELECT CASE WHEN count(*)=1 THEN max(binding_id) END FROM work_bindings
+                        WHERE work_uid=twb.work_uid AND identity_state='confirmed')
                      WHERE p.status = 'active'
                        AND t.status IN ('proposed','in_progress')
                        AND (?1 IS NULL OR t.plan_id = ?1)
@@ -432,21 +427,20 @@ impl Store {
             let mut stmt = self
                 .conn
                 .prepare(
-                    "SELECT t.kind, t.seq, p.slug, t.title, wb.remote_url, wo.linked_prs_json
-                     FROM tasks t
-                     JOIN task_summary ts ON ts.task_id = t.task_id
-                     JOIN plans p ON p.plan_id = t.plan_id
-                     LEFT JOIN task_work_bindings twb ON twb.task_id = t.task_id
-                     LEFT JOIN work_bindings wb ON wb.work_uid = twb.work_uid
-                     LEFT JOIN work_observations wo ON wo.work_uid = twb.work_uid
-                     WHERE p.status = 'active'
-                       AND t.status IN ('proposed','in_progress')
-                       AND (?1 IS NULL OR t.plan_id = ?1)
-                       AND (
-                           (wo.linked_prs_json IS NOT NULL AND wo.linked_prs_json <> '[]')
-                           OR (t.status = 'in_progress' AND ts.open_children = 0 AND ts.open_deps = 0 AND ts.open_gates = 0
-                               AND EXISTS (SELECT 1 FROM commit_associations ca WHERE ca.task_id = t.task_id))
-                       )
+                    "SELECT t.kind,t.seq,p.slug,t.title,
+                         (SELECT CASE WHEN count(*)=1 THEN max(b.remote_url) END
+                          FROM work_bindings b JOIN work_observations o USING(binding_id)
+                          WHERE b.work_uid=twb.work_uid AND b.identity_state='confirmed' AND o.reviewable_pr_count>0),
+                         EXISTS(SELECT 1 FROM work_bindings b JOIN work_observations o USING(binding_id)
+                          WHERE b.work_uid=twb.work_uid AND b.identity_state='confirmed' AND o.reviewable_pr_count>0) AS has_review
+                     FROM tasks t JOIN task_summary ts USING(task_id) JOIN plans p ON p.plan_id=t.plan_id
+                     LEFT JOIN task_work_bindings twb ON twb.task_id=t.task_id
+                     WHERE p.status='active' AND t.status IN ('proposed','in_progress')
+                       AND (?1 IS NULL OR t.plan_id=?1)
+                       AND (has_review OR (t.status='in_progress' AND ts.open_children=0 AND ts.open_deps=0
+                            AND ts.open_gates=0 AND ts.work_blockers=0
+                            AND NOT EXISTS(SELECT 1 FROM work_conflicts c WHERE c.work_uid=twb.work_uid AND c.resolution IS NULL AND c.invalidates_proofs=1)
+                            AND EXISTS(SELECT 1 FROM commit_associations ca WHERE ca.task_id=t.task_id)))
                      ORDER BY ts.priority_rank ASC, t.seq ASC LIMIT 20",
                 )
                 .map_err(map_sql_err)?;
@@ -455,8 +449,7 @@ impl Store {
             while let Some(r) = rows.next().map_err(map_sql_err)? {
                 let kind = TaskKind::parse_any(&r.get::<_, String>(0).map_err(map_sql_err)?)?;
                 let seq: i64 = r.get(1).map_err(map_sql_err)?;
-                let prs_json: Option<String> = r.get(5).map_err(map_sql_err)?;
-                let reason = if prs_json.as_deref().is_some_and(|s| s != "[]") {
+                let reason = if r.get::<_, bool>(5).map_err(map_sql_err)? {
                     "linked PR open".to_owned()
                 } else {
                     "commits recorded, zero open obligations".to_owned()
@@ -482,7 +475,9 @@ impl Store {
                      JOIN task_summary ts ON ts.task_id = t.task_id
                      JOIN plans p ON p.plan_id = t.plan_id
                      LEFT JOIN task_work_bindings twb ON twb.task_id = t.task_id
-                     LEFT JOIN work_bindings wb ON wb.work_uid = twb.work_uid
+                     LEFT JOIN work_bindings wb ON wb.binding_id = (
+                        SELECT CASE WHEN count(*)=1 THEN max(binding_id) END FROM work_bindings
+                        WHERE work_uid=twb.work_uid AND identity_state='confirmed')
                      WHERE p.status = 'active' AND t.status = 'in_progress'
                        AND (?1 IS NULL OR t.plan_id = ?1)
                      ORDER BY ts.priority_rank ASC, t.seq ASC LIMIT 20",
@@ -532,7 +527,9 @@ impl Store {
                      JOIN tasks t ON t.task_id = ts.task_id
                      JOIN plans p ON p.plan_id = ts.plan_id
                      LEFT JOIN task_work_bindings twb ON twb.task_id = t.task_id
-                     LEFT JOIN work_bindings wb ON wb.work_uid = twb.work_uid
+                     LEFT JOIN work_bindings wb ON wb.binding_id = (
+                        SELECT CASE WHEN count(*)=1 THEN max(binding_id) END FROM work_bindings
+                        WHERE work_uid=twb.work_uid AND identity_state='confirmed')
                      WHERE p.status = 'active' AND t.status = 'proposed' AND ts.readiness = 0
                        AND (?1 IS NULL OR ts.plan_id = ?1)
                      ORDER BY ts.priority_rank ASC, ts.immediate_unlocks DESC, ts.seq ASC LIMIT ?2",
@@ -606,7 +603,9 @@ impl Store {
                      LEFT JOIN tasks pt ON pt.task_id = t.parent_id
                      LEFT JOIN events e ON e.event_id = ts.last_note_id
                      LEFT JOIN task_work_bindings twb ON twb.task_id = t.task_id
-                     LEFT JOIN work_bindings wb ON wb.work_uid = twb.work_uid
+                     LEFT JOIN work_bindings wb ON wb.binding_id = (
+                        SELECT CASE WHEN count(*)=1 THEN max(binding_id) END FROM work_bindings
+                        WHERE work_uid=twb.work_uid AND identity_state='confirmed')
                      WHERE p.status = 'active' AND t.status = 'in_progress'
                        AND (?1 IS NULL OR ts.plan_id = ?1)
                      ORDER BY ts.priority_rank ASC, ts.seq ASC LIMIT ?2",
@@ -629,7 +628,9 @@ impl Store {
                      LEFT JOIN tasks pt ON pt.task_id = t.parent_id
                      LEFT JOIN events e ON e.event_id = ts.last_note_id
                      LEFT JOIN task_work_bindings twb ON twb.task_id = t.task_id
-                     LEFT JOIN work_bindings wb ON wb.work_uid = twb.work_uid
+                     LEFT JOIN work_bindings wb ON wb.binding_id = (
+                        SELECT CASE WHEN count(*)=1 THEN max(binding_id) END FROM work_bindings
+                        WHERE work_uid=twb.work_uid AND identity_state='confirmed')
                      WHERE p.status = 'active' AND t.status = 'proposed' AND ts.readiness = 0
                        AND (?1 IS NULL OR ts.plan_id = ?1)
                      ORDER BY ts.priority_rank ASC, ts.immediate_unlocks DESC, ts.seq ASC LIMIT ?2",
@@ -652,7 +653,9 @@ impl Store {
                      LEFT JOIN tasks pt ON pt.task_id = t.parent_id
                      LEFT JOIN events e ON e.event_id = ts.last_note_id
                      LEFT JOIN task_work_bindings twb ON twb.task_id = t.task_id
-                     LEFT JOIN work_bindings wb ON wb.work_uid = twb.work_uid
+                     LEFT JOIN work_bindings wb ON wb.binding_id = (
+                        SELECT CASE WHEN count(*)=1 THEN max(binding_id) END FROM work_bindings
+                        WHERE work_uid=twb.work_uid AND identity_state='confirmed')
                      WHERE p.status = 'active' AND t.status IN ('proposed','in_progress') AND ts.readiness = 1
                        AND (?1 IS NULL OR ts.plan_id = ?1)
                      ORDER BY ts.priority_rank ASC, ts.seq ASC LIMIT ?2",
@@ -833,7 +836,9 @@ impl Store {
                      LEFT JOIN tasks pt ON pt.task_id = t.parent_id
                      LEFT JOIN events e ON e.event_id = ts.last_note_id
                      LEFT JOIN task_work_bindings twb ON twb.task_id = t.task_id
-                     LEFT JOIN work_bindings wb ON wb.work_uid = twb.work_uid
+                     LEFT JOIN work_bindings wb ON wb.binding_id = (
+                        SELECT CASE WHEN count(*)=1 THEN max(binding_id) END FROM work_bindings
+                        WHERE work_uid=twb.work_uid AND identity_state='confirmed')
                      WHERE t.parent_id = ?1
                      ORDER BY t.seq ASC",
                 )
@@ -936,24 +941,24 @@ impl Store {
                 .map_err(map_sql_err)?
         };
 
-        let work_url: Option<String> = self
-            .conn
-            .prepare_cached(
-                "SELECT wb.remote_url FROM task_work_bindings twb
-                 JOIN work_bindings wb ON wb.work_uid = twb.work_uid
-                 WHERE twb.task_id=?1 LIMIT 1",
-            )
+        let mut urls=self.conn.prepare_cached(
+            "SELECT wb.remote_url FROM task_work_bindings twb JOIN work_bindings wb USING(work_uid)
+             WHERE twb.task_id=?1 AND wb.identity_state='confirmed' ORDER BY wb.repository,wb.remote_number",
+        ).map_err(map_sql_err)?;
+        let work_urls: Vec<String> = urls
+            .query_map([task_id], |r| r.get(0))
             .map_err(map_sql_err)?
-            .query_row([task_id], |r| r.get(0))
-            .optional()
-            .map_err(map_sql_err)?
-            .flatten();
-
+            .collect::<rusqlite::Result<_>>()
+            .map_err(map_sql_err)?;
+        let work_url = match work_urls.as_slice() {
+            [url] => Some(url.clone()),
+            _ => None,
+        };
         let open_conflicts: Vec<String> = {
             let mut stmt = self
                 .conn
                 .prepare_cached(
-                    "SELECT wc.conflict_id, wc.field FROM work_conflicts wc
+                    "SELECT wc.conflict_id, wc.field FROM visible_work_conflicts wc
                      JOIN task_work_bindings twb ON twb.work_uid = wc.work_uid
                      WHERE twb.task_id=?1 AND wc.resolution IS NULL ORDER BY wc.detected_at DESC",
                 )
@@ -986,6 +991,7 @@ impl Store {
             latest_note,
             recent_events,
             work_url,
+            work_urls,
             open_conflicts,
         })
     }
@@ -1049,7 +1055,9 @@ impl Store {
                      LEFT JOIN tasks pt ON pt.task_id = t.parent_id
                      LEFT JOIN events e ON e.event_id = ts.last_note_id
                      LEFT JOIN task_work_bindings twb ON twb.task_id = t.task_id
-                     LEFT JOIN work_bindings wb ON wb.work_uid = twb.work_uid
+                     LEFT JOIN work_bindings wb ON wb.binding_id = (
+                        SELECT CASE WHEN count(*)=1 THEN max(binding_id) END FROM work_bindings
+                        WHERE work_uid=twb.work_uid AND identity_state='confirmed')
                      WHERE t.status IN ('proposed','in_progress') AND ts.readiness = 0
                      ORDER BY CASE t.status WHEN 'in_progress' THEN 0 ELSE 1 END, ts.priority_rank ASC, ts.immediate_unlocks DESC, t.seq ASC
                      LIMIT ?2",
@@ -1249,7 +1257,9 @@ impl Store {
                  LEFT JOIN tasks pt ON pt.task_id = t.parent_id
                  LEFT JOIN events e ON e.event_id = ts.last_note_id
                  LEFT JOIN task_work_bindings twb ON twb.task_id = t.task_id
-                 LEFT JOIN work_bindings wb ON wb.work_uid = twb.work_uid
+                 LEFT JOIN work_bindings wb ON wb.binding_id = (
+                        SELECT CASE WHEN count(*)=1 THEN max(binding_id) END FROM work_bindings
+                        WHERE work_uid=twb.work_uid AND identity_state='confirmed')
                  WHERE (?1 IS NULL OR t.plan_id = ?1)
                    AND (?7 = 0 OR p.status = 'active')
                    AND (?8 = 0 OR t.status IN ('proposed','in_progress'))
@@ -1511,13 +1521,13 @@ impl Store {
             .map_err(map_sql_err)?;
         let shared_work_items: i64 = self
             .conn
-            .prepare_cached("SELECT COUNT(*) FROM work_items")
+            .prepare_cached("SELECT COUNT(DISTINCT work_uid) FROM work_bindings WHERE identity_state='confirmed'")
             .map_err(map_sql_err)?
             .query_row([], |r| r.get(0))
             .map_err(map_sql_err)?;
         let open_conflicts: i64 = self
             .conn
-            .prepare_cached("SELECT COUNT(*) FROM work_conflicts WHERE resolution IS NULL")
+            .prepare_cached("SELECT COUNT(*) FROM visible_work_conflicts WHERE resolution IS NULL")
             .map_err(map_sql_err)?
             .query_row([], |r| r.get(0))
             .map_err(map_sql_err)?;
@@ -1577,16 +1587,14 @@ impl Store {
         let head_oid = git.current_head();
         let mut diff_cache = HashMap::<String, Option<Vec<String>>>::new();
 
-        let sql = "SELECT t.task_id, t.kind, t.seq, g.name, g.evidence_locator, g.evidence_sha256,
-                          er.subject_commit, er.declared_scope_json, er.outcome, er.authority
-                   FROM gates g
-                   JOIN tasks t ON t.task_id = g.task_id
-                   LEFT JOIN evidence_receipts er ON er.receipt_id = (
-                       SELECT r2.receipt_id FROM evidence_receipts r2
-                       WHERE r2.task_id = g.task_id AND r2.gate_name = g.name
-                       ORDER BY r2.recorded_at DESC LIMIT 1
-                   )
-                   WHERE g.status = 'resolved' AND g.evidence_locator IS NOT NULL
+        let sql = "SELECT t.task_id, t.kind, t.seq, g.name, coalesce(g.evidence_locator,er.locator),coalesce(g.evidence_sha256,er.digest),
+                          er.subject_commit, er.declared_scope_json, er.outcome, er.authority,
+                          w.work_uid IS NOT NULL AND (g.status!='resolved' OR er.work_proof_epoch IS NULL OR er.work_proof_epoch IS NOT w.proof_epoch OR er.work_proof_digest IS NOT w.proof_digest)
+                   FROM gates g JOIN tasks t USING(task_id)
+                   LEFT JOIN task_work_bindings tw USING(task_id) LEFT JOIN work_items w USING(work_uid)
+                   LEFT JOIN evidence_receipts er ON er.receipt_id=coalesce(g.resolution_receipt_id,(
+                       SELECT r2.receipt_id FROM evidence_receipts r2 WHERE r2.task_id=g.task_id AND r2.gate_name=g.name AND (w.work_uid IS NULL OR (w.proof_gate_id=g.gate_id AND g.status='open' AND r2.outcome='pass')) ORDER BY r2.recorded_at DESC,r2.rowid DESC LIMIT 1))
+                   WHERE ((g.status='resolved' AND g.evidence_locator IS NOT NULL) OR (g.status='open' AND w.proof_gate_id=g.gate_id AND er.receipt_id IS NOT NULL))
                      AND (?1 IS NULL OR t.seq = ?1)
                    ORDER BY t.seq ASC, g.gate_id ASC";
         let mut stmt = self.conn.prepare(sql).map_err(map_sql_err)?;
@@ -1707,6 +1715,7 @@ impl Store {
                 .unwrap_or_default();
             let mut changed_paths = Vec::new();
             let applicability = match (&subject_commit, &head_oid) {
+                _ if r.get::<_, bool>(10).map_err(map_sql_err)? => EvidenceApplicability::Stale,
                 (Some(subj), Some(head)) if subj.eq_ignore_ascii_case(head) => {
                     EvidenceApplicability::Current
                 }
@@ -1908,70 +1917,29 @@ impl Store {
             }
         }
 
-        // 6. Commitment chain count check (fast) + full SHA-256 chain replay under --deep
-        let (ev_cnt, com_cnt): (i64, i64) = self
+        check_chain(&self.conn, deep, &mut findings)?;
+        let holds: i64 = self
             .conn
             .query_row(
-                "SELECT (SELECT COUNT(*) FROM canonical_events), (SELECT COUNT(*) FROM event_commitments)",
+                "SELECT count(*) FROM work_legacy WHERE reviewed_at IS NULL",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| r.get(0),
             )
             .map_err(map_sql_err)?;
-        if ev_cnt != com_cnt {
+        if holds > 0 {
             findings.push(AuditFinding {
-                severity: "error".into(),
-                check: "commitment_count".into(),
-                message: format!(
-                    "event_commitments ({com_cnt}) does not match canonical_events ({ev_cnt})"
-                ),
+                severity: "warning".into(),
+                check: "legacy_review".into(),
+                message: format!("{holds} legacy records require review; inspect conflicts"),
             });
         }
-
-        if deep {
-            let mut stmt = self
-                .conn
-                .prepare(
-                    "SELECT ce.event_id, ce.at, ce.actor, ce.entity, ce.entity_seq, ce.kind, ce.why, ce.payload, ec.digest
-                     FROM canonical_events ce
-                     LEFT JOIN event_commitments ec ON ec.event_id = ce.event_id
-                     ORDER BY ce.event_id ASC",
-                )
-                .map_err(map_sql_err)?;
-            let mut rows = stmt.query([]).map_err(map_sql_err)?;
-            let mut prev: Option<[u8; 32]> = None;
-            while let Some(r) = rows.next().map_err(map_sql_err)? {
-                let eid: i64 = r.get(0).map_err(map_sql_err)?;
-                let at: String = r.get(1).map_err(map_sql_err)?;
-                let actor: String = r.get(2).map_err(map_sql_err)?;
-                let entity: String = r.get(3).map_err(map_sql_err)?;
-                let entity_seq: Option<i64> = r.get(4).map_err(map_sql_err)?;
-                let kind: String = r.get(5).map_err(map_sql_err)?;
-                let why: Option<String> = r.get(6).map_err(map_sql_err)?;
-                let payload: Option<String> = r.get(7).map_err(map_sql_err)?;
-                let stored: Option<Vec<u8>> = r.get(8).map_err(map_sql_err)?;
-                let bytes = canonical_event_bytes(
-                    eid,
-                    &at,
-                    &actor,
-                    &entity,
-                    entity_seq,
-                    &kind,
-                    why.as_deref(),
-                    payload.as_deref(),
-                );
-                let expected = chain_commitment(prev.as_ref(), &bytes);
-                if stored.as_deref() != Some(expected.as_slice()) {
-                    findings.push(AuditFinding {
-                        severity: "error".into(),
-                        check: "commitment_chain".into(),
-                        message: format!("commitment digest mismatch at event @{eid}"),
-                    });
-                    break;
-                }
-                prev = Some(expected);
-            }
+        if self.restore_required()? {
+            findings.push(AuditFinding {
+                severity: "warning".into(),
+                check: "restore".into(),
+                message: "restored authority: run sync --recover before publication".into(),
+            });
         }
-
         let ok = findings.iter().all(|f| f.severity != "error");
         Ok(AuditReport {
             ok,
@@ -1984,33 +1952,76 @@ impl Store {
 
     /// Safe SQLite online backup with SHA-256 verification.
     pub fn backup(&self, dest: &Path) -> PtResult<BackupReceipt> {
-        let lower = dest.to_string_lossy().to_ascii_lowercase();
-        for suffix in ["-wal", "-shm", "-journal"] {
-            if lower.ends_with(suffix) {
-                return Err(PtError::invalid(format!(
-                    "refusing backup destination '{}' with reserved SQLite sidecar suffix '{suffix}'",
-                    dest.display()
-                )));
-            }
-        }
-        if let Some(parent) = dest.parent()
-            && !parent.as_os_str().is_empty()
-        {
+        Self::backup_existing(&self.path, dest)
+    }
+
+    /// Use a separate, read-only snapshot, including during an IMMEDIATE migration.
+    pub fn backup_existing(src: &Path, dest: &Path) -> PtResult<BackupReceipt> {
+        use rusqlite::{OpenFlags, backup::StepResult};
+        let reader = Connection::open_with_flags(src, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(map_sql_err)?;
+        crate::configure_connection(&reader, true)?;
+        let snapshot = reader.unchecked_transaction().map_err(map_sql_err)?;
+        let version = crate::authority_version(&snapshot, src)?;
+        crate::reject_sidecars(dest)?;
+        if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
-        let (head_event_id, head_digest) = self.head_commitment()?;
+        std::fs::File::create_new(dest)?;
+        let mut copy = Connection::open_with_flags(dest, OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .map_err(map_sql_err)?;
         {
-            let mut dst_conn = Connection::open(dest).map_err(map_sql_err)?;
-            let backup = Backup::new(&self.conn, &mut dst_conn).map_err(map_sql_err)?;
-            backup
-                .run_to_completion(256, Duration::from_millis(10), None)
-                .map_err(map_sql_err)?;
+            let backup = Backup::new(&snapshot, &mut copy).map_err(map_sql_err)?;
+            let mut retries = 0;
+            loop {
+                match backup.step(256).map_err(map_sql_err)? {
+                    StepResult::Done => break,
+                    StepResult::More => {}
+                    StepResult::Busy | StepResult::Locked if retries < 100 => {
+                        retries += 1;
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    _ => return Err(PtError::busy("SQLite backup could not finish")),
+                }
+            }
         }
+        snapshot.commit().map_err(map_sql_err)?;
+        if crate::authority_version(&copy, dest)? != version {
+            return Err(PtError::schema_mismatch("copy version mismatch"));
+        }
+        if version == papertiger_core::SCHEMA_VERSION {
+            crate::validate_open(&copy, dest, true)?;
+            write_guard::admit_connection(&copy)?;
+            copy.execute("INSERT INTO meta(key,value) VALUES ('sync_restore_required','1') ON CONFLICT(key) DO UPDATE SET value='1'",[]).map_err(map_sql_err)?;
+        }
+        crate::schema::check_integrity(&copy)?;
+        let (head_event_id, head_digest) = if version == 14 {
+            (
+                copy.query_row("SELECT coalesce(max(event_id),0) FROM events", [], |r| {
+                    r.get(0)
+                })
+                .map_err(map_sql_err)?,
+                String::new(),
+            )
+        } else {
+            verify_chain(&copy)?;
+            read_head(&copy)?
+        };
+        let blocked: i64 = copy
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
+            .map_err(map_sql_err)?;
+        if blocked != 0 {
+            return Err(PtError::busy("backup checkpoint blocked"));
+        }
+        copy.close().map_err(|(_, err)| map_sql_err(err))?;
+        crate::reject_sidecars(dest)?;
         let (sha256, bytes) = hash_file_sha256(dest)?;
         Ok(BackupReceipt {
+            schema_version: version,
+            commitment_available: version != 14,
             destination: dest.display().to_string(),
-            bytes,
             sha256,
+            bytes,
             head_event_id,
             head_digest,
         })
@@ -2175,18 +2186,29 @@ impl Store {
         }
         write_guard::admit_connection(&self.conn)?;
 
-        let existing_plans: i64 = self
+        let tx = self
             .conn
-            .query_row("SELECT COUNT(*) FROM plans", [], |r| r.get(0))
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(map_sql_err)?;
-        if existing_plans > 0 {
-            return Err(PtError::conflict(
-                "refusing to import into a non-empty Papertiger authority",
-            )
-            .with_hint("initialize an empty destination database first"));
+        for table in write_guard::GUARDED_TABLES {
+            let filter = if *table == "meta" {
+                " WHERE key NOT IN ('authority','schema_version')"
+            } else {
+                ""
+            };
+            if tx
+                .query_row(
+                    &format!("SELECT EXISTS(SELECT 1 FROM {table}{filter})"),
+                    [],
+                    |r| r.get::<_, bool>(0),
+                )
+                .map_err(map_sql_err)?
+            {
+                return Err(PtError::conflict(
+                    "refusing to import into a non-empty Papertiger authority",
+                ));
+            }
         }
-
-        let tx = self.conn.unchecked_transaction().map_err(map_sql_err)?;
         tx.execute_batch("PRAGMA defer_foreign_keys = ON;")
             .map_err(map_sql_err)?;
 
@@ -2471,6 +2493,14 @@ fn collect_compact_tasks(
                 let bs: i64 = br.get(1).map_err(map_sql_err)?;
                 bl.push(bk.format_handle(bs));
             }
+            if conn
+                .prepare_cached("SELECT work_blockers>0 FROM task_summary WHERE task_id=?1")
+                .map_err(map_sql_err)?
+                .query_row([task_id], |r| r.get::<_, bool>(0))
+                .map_err(map_sql_err)?
+            {
+                bl.push("remote review required".into());
+            }
             bl
         } else {
             Vec::new()
@@ -2584,5 +2614,94 @@ pub(crate) fn truncate_inline(s: &str, max_chars: usize) -> String {
     } else {
         let cut: String = flat.chars().take(max_chars.saturating_sub(1)).collect();
         format!("{cut}…")
+    }
+}
+
+fn check_chain(conn: &Connection, deep: bool, findings: &mut Vec<AuditFinding>) -> PtResult<()> {
+    // 6. Commitment chain count check (fast) + full SHA-256 chain replay under --deep
+    let (ev_cnt, com_cnt): (i64, i64) = conn
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM canonical_events), (SELECT COUNT(*) FROM event_commitments)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(map_sql_err)?;
+    if ev_cnt != com_cnt {
+        findings.push(AuditFinding {
+            severity: "error".into(),
+            check: "commitment_count".into(),
+            message: format!(
+                "event_commitments ({com_cnt}) does not match canonical_events ({ev_cnt})"
+            ),
+        });
+    }
+
+    if deep {
+        let mut stmt = conn
+                .prepare(
+                    "SELECT ce.event_id, ce.at, ce.actor, ce.entity, ce.entity_seq, ce.kind, ce.why, ce.payload, ec.digest
+                     FROM canonical_events ce
+                     LEFT JOIN event_commitments ec ON ec.event_id = ce.event_id
+                     ORDER BY ce.event_id ASC",
+                )
+                .map_err(map_sql_err)?;
+        let mut rows = stmt.query([]).map_err(map_sql_err)?;
+        let mut prev: Option<[u8; 32]> = None;
+        while let Some(r) = rows.next().map_err(map_sql_err)? {
+            let eid: i64 = r.get(0).map_err(map_sql_err)?;
+            let at: String = r.get(1).map_err(map_sql_err)?;
+            let actor: String = r.get(2).map_err(map_sql_err)?;
+            let entity: String = r.get(3).map_err(map_sql_err)?;
+            let entity_seq: Option<i64> = r.get(4).map_err(map_sql_err)?;
+            let kind: String = r.get(5).map_err(map_sql_err)?;
+            let why: Option<String> = r.get(6).map_err(map_sql_err)?;
+            let payload: Option<String> = r.get(7).map_err(map_sql_err)?;
+            let stored: Option<Vec<u8>> = r.get(8).map_err(map_sql_err)?;
+            let bytes = canonical_event_bytes(
+                eid,
+                &at,
+                &actor,
+                &entity,
+                entity_seq,
+                &kind,
+                why.as_deref(),
+                payload.as_deref(),
+            );
+            let expected = chain_commitment(prev.as_ref(), &bytes);
+            if stored.as_deref() != Some(expected.as_slice()) {
+                findings.push(AuditFinding {
+                    severity: "error".into(),
+                    check: "commitment_chain".into(),
+                    message: format!("commitment digest mismatch at event @{eid}"),
+                });
+                break;
+            }
+            prev = Some(expected);
+        }
+    }
+
+    Ok(())
+}
+pub(crate) fn verify_chain(conn: &Connection) -> PtResult<()> {
+    let mut findings = Vec::new();
+    check_chain(conn, true, &mut findings)?;
+    if let Some(first) = findings.first() {
+        return Err(PtError::schema_mismatch(&first.message));
+    }
+    Ok(())
+}
+
+fn read_head(conn: &Connection) -> PtResult<(i64, String)> {
+    let row: Option<(i64, Vec<u8>)> = conn
+        .prepare_cached(
+            "SELECT event_id, digest FROM event_commitments ORDER BY event_id DESC LIMIT 1",
+        )
+        .map_err(map_sql_err)?
+        .query_row([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()
+        .map_err(map_sql_err)?;
+    match row {
+        Some((id, bytes)) => Ok((id, hex_encode(&bytes))),
+        None => Ok((0, "0".repeat(64))),
     }
 }

@@ -157,13 +157,16 @@ pub fn resolve_authority(
         }
         if let Some(root) = main_root {
             let candidate = default_db_path(&root);
-            if candidate.is_file() {
+            if candidate.is_file()
+                || find_git_toplevel(cwd).is_some_and(|top| top.join(".git").is_file())
+            {
+                let exists = candidate.is_file();
                 return AuthorityResolution {
                     db_path: candidate,
                     project_root: root,
                     source: AuthoritySource::LinkedWorktreeMainTree,
                     route_file: None,
-                    exists: true,
+                    exists,
                 };
             }
         }

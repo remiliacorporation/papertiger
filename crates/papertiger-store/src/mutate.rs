@@ -370,164 +370,11 @@ impl Store {
         input: &NewTask,
     ) -> PtResult<MutationReceipt> {
         self.ensure_writable()?;
-        let title = validate_title(&input.title)?;
-        if input.kind == TaskKind::Work {
-            return Err(PtError::invalid(
-                "legacy kind 'work' cannot be assigned to new tasks",
-            ));
-        }
-        let mut clean_tags = Vec::with_capacity(input.tags.len());
-        for t in &input.tags {
-            clean_tags.push(validate_tag(t)?);
-        }
-
-        let req_digest = input.request_id.as_ref().map(|_| {
-            sha256_hex(
-                serde_json::json!({
-                    "op": "task_add",
-                    "plan": input.plan,
-                    "parent": input.parent_seq,
-                    "title": title,
-                    "intent": input.intent,
-                    "kind": input.kind.as_str(),
-                    "priority": input.priority.as_str(),
-                    "tags": clean_tags,
-                    "needs": input.needs_seqs,
-                })
-                .to_string()
-                .as_bytes(),
-            )
-        });
-
-        let now = now_rfc3339();
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_sql_err)?;
-
-        if let (Some(rid), Some(dig)) = (&input.request_id, &req_digest)
-            && let Some(mut receipt) = check_idempotency(&tx, rid, dig)?
-        {
-            receipt.replayed = true;
-            return Ok(receipt);
-        }
-
-        upsert_session(&tx, session, &now)?;
-
-        // Resolve parent & plan
-        let (parent_id, parent_plan_id) = match input.parent_seq {
-            Some(pseq) => {
-                let (pid, plid): (i64, i64) = tx
-                    .prepare_cached("SELECT task_id, plan_id FROM tasks WHERE seq=?1")
-                    .map_err(map_sql_err)?
-                    .query_row([pseq], |r| Ok((r.get(0)?, r.get(1)?)))
-                    .optional()
-                    .map_err(map_sql_err)?
-                    .ok_or_else(|| PtError::not_found(format!("parent task #{pseq} not found")))?;
-                (Some(pid), Some(plid))
-            }
-            None => (None, None),
-        };
-
-        let (plan_id, plan_slug) = resolve_target_plan(&tx, input.plan.as_deref(), parent_plan_id)?;
-
-        // Resolve dependency IDs
-        let mut dep_ids = Vec::with_capacity(input.needs_seqs.len());
-        for &dseq in &input.needs_seqs {
-            let did: i64 = tx
-                .prepare_cached("SELECT task_id FROM tasks WHERE seq=?1")
-                .map_err(map_sql_err)?
-                .query_row([dseq], |r| r.get(0))
-                .optional()
-                .map_err(map_sql_err)?
-                .ok_or_else(|| PtError::not_found(format!("dependency task #{dseq} not found")))?;
-            dep_ids.push(did);
-        }
-
-        let seq: i64 = tx
-            .prepare_cached("SELECT COALESCE(MAX(seq), 0) + 1 FROM tasks")
-            .map_err(map_sql_err)?
-            .query_row([], |r| r.get(0))
-            .map_err(map_sql_err)?;
-
-        tx.execute(
-            "INSERT INTO tasks (seq, plan_id, parent_id, title, intent, kind, status, priority, created_at, updated_at)
-             VALUES (?1,?2,?3,?4,?5,?6,'proposed',?7,?8,?8)",
-            params![
-                seq,
-                plan_id,
-                parent_id,
-                title,
-                input.intent.trim(),
-                input.kind.as_str(),
-                input.priority.as_str(),
-                now
-            ],
-        )
-        .map_err(map_sql_err)?;
-        let task_id = tx.last_insert_rowid();
-
-        for tag in &clean_tags {
-            tx.execute(
-                "INSERT OR IGNORE INTO task_tags (task_id, tag) VALUES (?1, ?2)",
-                params![task_id, tag],
-            )
-            .map_err(map_sql_err)?;
-        }
-
-        for &did in &dep_ids {
-            tx.execute(
-                "INSERT OR IGNORE INTO deps (task_id, depends_on) VALUES (?1, ?2)",
-                params![task_id, did],
-            )
-            .map_err(map_sql_err)?;
-        }
-
-        let payload = serde_json::json!({
-            "title": title,
-            "kind": input.kind.as_str(),
-            "priority": input.priority.as_str(),
-            "parent": input.parent_seq,
-            "tags": clean_tags,
-            "needs": input.needs_seqs,
-        });
-        let event_id = append_event(
-            &tx,
-            &now,
-            &session.actor,
-            "task",
-            Some(task_id),
-            Some(&plan_slug),
-            Some(seq),
-            None,
-            "create",
-            None,
-            Some(&payload),
-        )?;
-
-        let mut affected = BTreeSet::new();
-        affected.insert(task_id);
-        if let Some(pid) = parent_id {
-            affected.insert(pid);
-        }
-        for &did in &dep_ids {
-            affected.insert(did);
-        }
-        refresh_tasks_and_plans(&tx, &affected, &[plan_id], &[task_id])?;
-
-        let receipt = MutationReceipt {
-            event_id,
-            seq: Some(seq),
-            handle: Some(input.kind.format_handle(seq)),
-            revision: Some(1),
-            claim_epoch: None,
-            plan: Some(plan_slug),
-            detail: Some(title),
-            replayed: false,
-        };
-        if let (Some(rid), Some(dig)) = (&input.request_id, &req_digest) {
-            record_idempotency(&tx, rid, dig, &receipt, &now)?;
-        }
+        let receipt = add_task_in(&tx, session, input)?;
         tx.commit().map_err(map_sql_err)?;
         Ok(receipt)
     }
@@ -833,6 +680,9 @@ impl Store {
         )
         .map_err(map_sql_err)?;
 
+        if cur.kind != new_kind || new_parent_id != cur.parent_id {
+            crate::work_store::publication::quarantine(&tx, cur.task_id)?;
+        }
         let payload = serde_json::json!({
             "title": new_title,
             "kind": new_kind.as_str(),
@@ -904,6 +754,7 @@ impl Store {
             )));
         }
 
+        require_no_work_holds(&tx, cur.task_id)?;
         // Check active non-expired claim held by a different session
         let (existing_claim, existing_exp, mut claim_epoch): (Option<String>, Option<String>, i64) = tx
             .prepare_cached("SELECT claim_session, claim_expires_at, claim_epoch FROM task_summary WHERE task_id=?1")
@@ -1281,9 +1132,11 @@ impl Store {
                 "cannot finish {}: {blocking_conflicts} unresolved proof-invalidating remote conflict(s)",
                 cur.handle()
             ))
-            .with_hint("inspect with `papertiger conflicts` and resolve with `papertiger resolve <conflict-id>`"));
+            .with_hint("inspect with `papertiger conflicts`"));
         }
 
+        require_no_work_holds(&tx, cur.task_id)?;
+        crate::work_store::proof::require_current(&tx, cur.task_id)?;
         // Check open children, unsettled deps, and open gates
         if open_children > 0 {
             return Err(PtError::open_obligation(format!(
@@ -1573,6 +1426,17 @@ impl Store {
         let rev = bump_revision(&tx, cur.task_id)?;
         let affected = neighborhood_for_status_change(&tx, cur.task_id, cur.parent_id)?;
         refresh_tasks_and_plans(&tx, &affected, &[cur.plan_id], &[])?;
+        if let Some(uid) = tx
+            .query_row(
+                "SELECT work_uid FROM task_work_bindings WHERE task_id=?1",
+                [cur.task_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(map_sql_err)?
+        {
+            crate::work_store::refresh_work(&tx, &uid)?;
+        }
         tx.commit().map_err(map_sql_err)?;
 
         Ok(MutationReceipt {
@@ -1682,6 +1546,17 @@ impl Store {
         let rev = bump_revision(&tx, cur.task_id)?;
         let affected = neighborhood_for_status_change(&tx, cur.task_id, cur.parent_id)?;
         refresh_tasks_and_plans(&tx, &affected, &[cur.plan_id], &[])?;
+        if let Some(uid) = tx
+            .query_row(
+                "SELECT work_uid FROM task_work_bindings WHERE task_id=?1",
+                [cur.task_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(map_sql_err)?
+        {
+            crate::work_store::refresh_work(&tx, &uid)?;
+        }
         tx.commit().map_err(map_sql_err)?;
 
         Ok(MutationReceipt {
@@ -1767,6 +1642,17 @@ impl Store {
         let rev = bump_revision(&tx, cur.task_id)?;
         let affected = neighborhood_for_status_change(&tx, cur.task_id, cur.parent_id)?;
         refresh_tasks_and_plans(&tx, &affected, &[cur.plan_id], &[])?;
+        if let Some(uid) = tx
+            .query_row(
+                "SELECT work_uid FROM task_work_bindings WHERE task_id=?1",
+                [cur.task_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(map_sql_err)?
+        {
+            crate::work_store::refresh_work(&tx, &uid)?;
+        }
         tx.commit().map_err(map_sql_err)?;
 
         Ok(MutationReceipt {
@@ -1935,6 +1821,7 @@ impl Store {
             Some(&payload),
         )?;
         refresh_task_fts(&tx, cur.task_id)?;
+        crate::work_store::publication::quarantine(&tx, cur.task_id)?;
         tx.commit().map_err(map_sql_err)?;
         Ok(MutationReceipt {
             event_id,
@@ -1984,6 +1871,7 @@ impl Store {
             Some(&payload),
         )?;
         refresh_task_fts(&tx, cur.task_id)?;
+        crate::work_store::publication::quarantine(&tx, cur.task_id)?;
         tx.commit().map_err(map_sql_err)?;
         Ok(MutationReceipt {
             event_id,
@@ -2129,6 +2017,7 @@ impl Store {
             affected.insert(existing_dep);
         }
         refresh_tasks_and_plans(&tx, &affected, &[task.plan_id, dep.plan_id], &[])?;
+        crate::work_store::publication::quarantine(&tx, task.task_id)?;
         tx.commit().map_err(map_sql_err)?;
 
         Ok(MutationReceipt {
@@ -2187,6 +2076,7 @@ impl Store {
             affected.insert(existing_dep);
         }
         refresh_tasks_and_plans(&tx, &affected, &[task.plan_id, dep.plan_id], &[])?;
+        crate::work_store::publication::quarantine(&tx, task.task_id)?;
         tx.commit().map_err(map_sql_err)?;
 
         Ok(MutationReceipt {
@@ -2211,6 +2101,9 @@ impl Store {
     ) -> PtResult<MutationReceipt> {
         self.ensure_writable()?;
         let clean_name = validate_tag(name)?;
+        if clean_name == crate::work_store::proof::MANAGED {
+            return Err(PtError::invalid("reserved managed review gate"));
+        }
         let clean_req = requirement.trim();
         if clean_req.is_empty() {
             return Err(PtError::invalid("gate requirement must not be empty"));
@@ -2337,6 +2230,27 @@ impl Store {
         upsert_session(&tx, session, &now)?;
         let cur = load_task_core(&tx, input.seq)?;
 
+        if clean_name == crate::work_store::proof::MANAGED
+            && (cur.status.is_terminal()
+                || subject_commit.is_none()
+                || input.outcome != EvidenceOutcome::Pass
+                || !matches!(
+                    input.authority,
+                    EvidenceAuthority::AgentReport | EvidenceAuthority::HumanAttestation
+                )
+                || !matches!(
+                    scheme.as_str(),
+                    "note" | "file" | "commit" | "https" | "pr" | "receipt"
+                )
+                || !locator
+                    .split_once(':')
+                    .is_some_and(|(_, v)| !v.trim().is_empty())
+                || locator.chars().any(char::is_control))
+        {
+            return Err(PtError::invalid(
+                "managed review needs open work, local passing evidence, valid locator and pinned subject",
+            ));
+        }
         let changed = tx
             .execute(
                 "UPDATE gates SET status='resolved', evidence_locator=?1, evidence_sha256=?2, note=?3, resolved_at=?4
@@ -2368,8 +2282,8 @@ impl Store {
         tx.execute(
             "INSERT INTO evidence_receipts (
                 receipt_id, task_id, gate_name, scheme, locator, digest,
-                subject_commit, declared_scope_json, outcome, authority, recorded_at
-             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                subject_commit, declared_scope_json, outcome, authority, recorded_at,work_proof_epoch,work_proof_digest
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,(SELECT proof_epoch FROM work_items JOIN task_work_bindings USING(work_uid) WHERE task_id=?2),(SELECT proof_digest FROM work_items JOIN task_work_bindings USING(work_uid) WHERE task_id=?2))",
             params![
                 receipt_id,
                 cur.task_id,
@@ -2386,6 +2300,11 @@ impl Store {
         )
         .map_err(map_sql_err)?;
 
+        tx.execute(
+            "UPDATE gates SET resolution_receipt_id=?1 WHERE task_id=?2 AND name=?3",
+            params![receipt_id, cur.task_id, clean_name],
+        )
+        .map_err(map_sql_err)?;
         let payload = serde_json::json!({
             "status": "resolved",
             "evidence_locator": locator,
@@ -2436,6 +2355,9 @@ impl Store {
     ) -> PtResult<MutationReceipt> {
         self.ensure_writable()?;
         let clean_name = validate_tag(name)?;
+        if clean_name == crate::work_store::proof::MANAGED {
+            return Err(PtError::invalid("reserved managed review gate"));
+        }
         let clean_why = why.trim();
         if clean_why.is_empty() {
             return Err(PtError::invalid(
@@ -2521,7 +2443,7 @@ impl Store {
 
         let changed = tx
             .execute(
-                "UPDATE gates SET status='open', resolved_at=NULL WHERE task_id=?1 AND name=?2",
+                "UPDATE gates SET status='open', resolution_receipt_id=NULL,evidence_locator=NULL,evidence_sha256=NULL,resolved_at=NULL WHERE task_id=?1 AND name=?2",
                 params![cur.task_id, clean_name],
             )
             .map_err(map_sql_err)?;
@@ -2550,6 +2472,17 @@ impl Store {
             affected.insert(d);
         }
         refresh_tasks_and_plans(&tx, &affected, &[cur.plan_id], &[])?;
+        if let Some(uid) = tx
+            .query_row(
+                "SELECT work_uid FROM task_work_bindings WHERE task_id=?1",
+                [cur.task_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(map_sql_err)?
+        {
+            crate::work_store::refresh_work(&tx, &uid)?;
+        }
         tx.commit().map_err(map_sql_err)?;
         Ok(MutationReceipt {
             event_id,
@@ -2572,6 +2505,9 @@ impl Store {
     ) -> PtResult<MutationReceipt> {
         self.ensure_writable()?;
         let clean_name = validate_tag(name)?;
+        if clean_name == crate::work_store::proof::MANAGED {
+            return Err(PtError::invalid("reserved managed review gate"));
+        }
         let now = now_rfc3339();
         let tx = self
             .conn
@@ -2906,8 +2842,8 @@ impl Store {
         tx.execute(
             "INSERT INTO evidence_receipts (
                 receipt_id, task_id, gate_name, scheme, locator, digest,
-                subject_commit, declared_scope_json, outcome, authority, metadata_json, recorded_at
-             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+                subject_commit, declared_scope_json, outcome, authority, metadata_json, recorded_at,work_proof_epoch,work_proof_digest
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,(SELECT proof_epoch FROM work_items JOIN task_work_bindings USING(work_uid) WHERE task_id=?2),(SELECT proof_digest FROM work_items JOIN task_work_bindings USING(work_uid) WHERE task_id=?2))",
             params![
                 receipt_id,
                 cur.task_id,
@@ -3301,7 +3237,7 @@ fn check_expected_revision(conn: &Connection, task_id: i64, expected: Option<i64
     Ok(())
 }
 
-fn bump_revision(conn: &Connection, task_id: i64) -> PtResult<i64> {
+pub(crate) fn bump_revision(conn: &Connection, task_id: i64) -> PtResult<i64> {
     conn.prepare_cached("UPDATE task_summary SET revision = revision + 1 WHERE task_id=?1")
         .map_err(map_sql_err)?
         .execute([task_id])
@@ -3419,9 +3355,23 @@ fn direct_deps_of(conn: &Connection, task_id: i64) -> PtResult<Vec<i64>> {
     Ok(res)
 }
 
+fn require_no_work_holds(conn: &Connection, tid: i64) -> PtResult<()> {
+    let held = conn
+        .prepare_cached("SELECT work_blockers>0 FROM task_summary WHERE task_id=?1")
+        .map_err(map_sql_err)?
+        .query_row([tid], |r| r.get::<_, bool>(0))
+        .map_err(map_sql_err)?;
+    if held {
+        return Err(PtError::conflict(
+            "work held for remote review; inspect conflicts and sync",
+        ));
+    }
+    Ok(())
+}
+
 /// Collect exact local neighborhood whose readiness / open_deps / immediate_unlocks may change
 /// when `task_id` changes status or retirement replacement.
-fn neighborhood_for_status_change(
+pub(crate) fn neighborhood_for_status_change(
     conn: &Connection,
     task_id: i64,
     parent_id: Option<i64>,
@@ -3481,14 +3431,18 @@ fn neighborhood_for_status_change(
 
 fn is_task_settled(conn: &Connection, mut task_id: i64) -> PtResult<bool> {
     for _ in 0..32 {
-        let row: Option<(String, Option<i64>)> = conn
-            .prepare_cached("SELECT status, replacement_task_id FROM tasks WHERE task_id=?1")
+        let row: Option<(String, Option<i64>, bool)> = conn
+            .prepare_cached(
+                "SELECT status,replacement_task_id,EXISTS(
+                SELECT 1 FROM task_work_bindings JOIN work_items USING(work_uid)
+                WHERE task_id=?1 AND hold_count>0) FROM tasks WHERE task_id=?1",
+            )
             .map_err(map_sql_err)?
-            .query_row([task_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .query_row([task_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .optional()
             .map_err(map_sql_err)?;
-        let Some((status_s, rep)) = row else {
-            return Ok(true);
+        let Some((status_s, rep, false)) = row else {
+            return Ok(false);
         };
         match TaskStatus::parse(&status_s)? {
             TaskStatus::Done => return Ok(true),
@@ -3516,17 +3470,17 @@ pub(crate) fn refresh_tasks_and_plans(
 
     // Pass 1: update counts and readiness for every affected task
     for &tid in affected_tasks {
-        let row: Option<(i64, i64, String, String, Option<String>)> = conn
+        let row = conn
             .prepare_cached(
-                "SELECT plan_id, seq, status, priority, pickup_session FROM tasks WHERE task_id=?1",
+                "SELECT plan_id,seq,status,priority,pickup_session,coalesce((SELECT hold_count FROM task_work_bindings JOIN work_items USING(work_uid) WHERE task_id=?1),0) FROM tasks WHERE task_id=?1",
             )
             .map_err(map_sql_err)?
             .query_row([tid], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,i64>(5)?))
             })
             .optional()
             .map_err(map_sql_err)?;
-        let Some((plan_id, seq, status_s, prio_s, pickup_session)) = row else {
+        let Some((plan_id, seq, status_s, prio_s, pickup_session, work_blockers)) = row else {
             continue;
         };
         plan_ids.insert(plan_id);
@@ -3562,7 +3516,7 @@ pub(crate) fn refresh_tasks_and_plans(
             3
         } else if open_children > 0 {
             2
-        } else if open_deps > 0 || external_blockers > 0 {
+        } else if open_deps > 0 || external_blockers > 0 || work_blockers > 0 {
             1
         } else {
             0
@@ -3593,8 +3547,8 @@ pub(crate) fn refresh_tasks_and_plans(
                 task_id, plan_id, seq, revision, last_event_id, last_note_id,
                 last_structural_event_id, open_children, total_children, open_deps,
                 external_blockers, open_gates, immediate_unlocks, readiness,
-                priority_rank, claim_session, claim_expires_at, claim_epoch
-             ) VALUES (?1,?2,?3,1,?4,?5,?6,?7,?8,?9,?10,?11,0,?12,?13,?14,NULL,0)
+                priority_rank, claim_session, claim_expires_at, claim_epoch,work_blockers
+             ) VALUES (?1,?2,?3,1,?4,?5,?6,?7,?8,?9,?10,?11,0,?12,?13,?14,NULL,0,?15)
              ON CONFLICT(task_id) DO UPDATE SET
                 plan_id = excluded.plan_id,
                 last_event_id = excluded.last_event_id,
@@ -3605,7 +3559,7 @@ pub(crate) fn refresh_tasks_and_plans(
                 open_deps = excluded.open_deps,
                 external_blockers = excluded.external_blockers,
                 open_gates = excluded.open_gates,
-                readiness = excluded.readiness,
+                work_blockers=excluded.work_blockers,readiness = excluded.readiness,
                 priority_rank = excluded.priority_rank",
         )
         .map_err(map_sql_err)?
@@ -3624,6 +3578,7 @@ pub(crate) fn refresh_tasks_and_plans(
             readiness,
             priority.rank(),
             pickup_session,
+            work_blockers,
         ])
         .map_err(map_sql_err)?;
     }
@@ -3640,7 +3595,7 @@ pub(crate) fn refresh_tasks_and_plans(
                  WHERE d.depends_on = ?1
                    AND dt.status IN ('proposed','in_progress')
                    AND ts.open_children = 0
-                   AND ts.external_blockers = 0
+                   AND ts.external_blockers = 0 AND ts.work_blockers=0
                    AND ts.open_deps = 1",
             )
             .map_err(map_sql_err)?
@@ -3772,4 +3727,165 @@ fn refresh_plan_summary(conn: &Connection, plan_id: i64) -> PtResult<()> {
     ])
     .map_err(map_sql_err)?;
     Ok(())
+}
+
+pub(crate) fn add_task_in(
+    tx: &Connection,
+    session: &SessionInfo,
+    input: &NewTask,
+) -> PtResult<MutationReceipt> {
+    let title = validate_title(&input.title)?;
+    if input.kind == TaskKind::Work {
+        return Err(PtError::invalid(
+            "legacy kind 'work' cannot be assigned to new tasks",
+        ));
+    }
+    let mut clean_tags = Vec::with_capacity(input.tags.len());
+    for t in &input.tags {
+        clean_tags.push(validate_tag(t)?);
+    }
+
+    let req_digest = input.request_id.as_ref().map(|_| {
+        sha256_hex(
+            serde_json::json!({
+                "op": "task_add",
+                "plan": input.plan,
+                "parent": input.parent_seq,
+                "title": title,
+                "intent": input.intent,
+                "kind": input.kind.as_str(),
+                "priority": input.priority.as_str(),
+                "tags": clean_tags,
+                "needs": input.needs_seqs,
+            })
+            .to_string()
+            .as_bytes(),
+        )
+    });
+
+    let now = now_rfc3339();
+    if let (Some(rid), Some(dig)) = (&input.request_id, &req_digest)
+        && let Some(mut receipt) = check_idempotency(tx, rid, dig)?
+    {
+        receipt.replayed = true;
+        return Ok(receipt);
+    }
+
+    upsert_session(tx, session, &now)?;
+
+    // Resolve parent & plan
+    let (parent_id, parent_plan_id) = match input.parent_seq {
+        Some(pseq) => {
+            let (pid, plid): (i64, i64) = tx
+                .prepare_cached("SELECT task_id, plan_id FROM tasks WHERE seq=?1")
+                .map_err(map_sql_err)?
+                .query_row([pseq], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()
+                .map_err(map_sql_err)?
+                .ok_or_else(|| PtError::not_found(format!("parent task #{pseq} not found")))?;
+            (Some(pid), Some(plid))
+        }
+        None => (None, None),
+    };
+
+    let (plan_id, plan_slug) = resolve_target_plan(tx, input.plan.as_deref(), parent_plan_id)?;
+
+    // Resolve dependency IDs
+    let mut dep_ids = Vec::with_capacity(input.needs_seqs.len());
+    for &dseq in &input.needs_seqs {
+        let did: i64 = tx
+            .prepare_cached("SELECT task_id FROM tasks WHERE seq=?1")
+            .map_err(map_sql_err)?
+            .query_row([dseq], |r| r.get(0))
+            .optional()
+            .map_err(map_sql_err)?
+            .ok_or_else(|| PtError::not_found(format!("dependency task #{dseq} not found")))?;
+        dep_ids.push(did);
+    }
+
+    let seq: i64 = tx
+        .prepare_cached("SELECT COALESCE(MAX(seq), 0) + 1 FROM tasks")
+        .map_err(map_sql_err)?
+        .query_row([], |r| r.get(0))
+        .map_err(map_sql_err)?;
+
+    tx.execute(
+            "INSERT INTO tasks (seq, plan_id, parent_id, title, intent, kind, status, priority, created_at, updated_at)
+             VALUES (?1,?2,?3,?4,?5,?6,'proposed',?7,?8,?8)",
+            params![
+                seq,
+                plan_id,
+                parent_id,
+                title,
+                input.intent.trim(),
+                input.kind.as_str(),
+                input.priority.as_str(),
+                now
+            ],
+        )
+        .map_err(map_sql_err)?;
+    let task_id = tx.last_insert_rowid();
+
+    for tag in &clean_tags {
+        tx.execute(
+            "INSERT OR IGNORE INTO task_tags (task_id, tag) VALUES (?1, ?2)",
+            params![task_id, tag],
+        )
+        .map_err(map_sql_err)?;
+    }
+
+    for &did in &dep_ids {
+        tx.execute(
+            "INSERT OR IGNORE INTO deps (task_id, depends_on) VALUES (?1, ?2)",
+            params![task_id, did],
+        )
+        .map_err(map_sql_err)?;
+    }
+
+    let payload = serde_json::json!({
+        "title": title,
+        "kind": input.kind.as_str(),
+        "priority": input.priority.as_str(),
+        "parent": input.parent_seq,
+        "tags": clean_tags,
+        "needs": input.needs_seqs,
+    });
+    let event_id = append_event(
+        tx,
+        &now,
+        &session.actor,
+        "task",
+        Some(task_id),
+        Some(&plan_slug),
+        Some(seq),
+        None,
+        "create",
+        None,
+        Some(&payload),
+    )?;
+
+    let mut affected = BTreeSet::new();
+    affected.insert(task_id);
+    if let Some(pid) = parent_id {
+        affected.insert(pid);
+    }
+    for &did in &dep_ids {
+        affected.insert(did);
+    }
+    refresh_tasks_and_plans(tx, &affected, &[plan_id], &[task_id])?;
+
+    let receipt = MutationReceipt {
+        event_id,
+        seq: Some(seq),
+        handle: Some(input.kind.format_handle(seq)),
+        revision: Some(1),
+        claim_epoch: None,
+        plan: Some(plan_slug),
+        detail: Some(title),
+        replayed: false,
+    };
+    if let (Some(rid), Some(dig)) = (&input.request_id, &req_digest) {
+        record_idempotency(tx, rid, dig, &receipt, &now)?;
+    }
+    Ok(receipt)
 }

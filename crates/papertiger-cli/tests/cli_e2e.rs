@@ -431,3 +431,79 @@ fn v1_consumer_cli_json_contracts_work_drop_in() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn init_backup_refusal_and_projection_help_are_actionable() {
+    let dir = temp_dir("migration");
+    for args in [
+        vec!["init", "--backup", "copy.sqlite"],
+        vec!["init", "--backup"],
+        vec!["init", "extra"],
+        vec!["init", "--backup", "one", "--backup", "two"],
+    ] {
+        assert!(!run_pt(&dir, &args).status.success());
+    }
+    assert!(!dir.join("state/papertiger.sqlite").exists());
+    assert!(run_pt(&dir, &["init"]).status.success());
+    assert!(
+        run_pt(&dir, &["backup", "--output", "copy.sqlite"])
+            .status
+            .success()
+    );
+    assert!(!run_pt(&dir, &["backup", "copy.sqlite"]).status.success());
+    assert!(
+        run_pt(&dir, &["--db", "copy.sqlite", "sync", "--recover"])
+            .status
+            .success()
+    );
+    for args in [
+        vec!["sync", "--recover=false"],
+        vec!["sync", "--recover", "--repo", "org/repo"],
+        vec!["sync", "--apply"],
+        vec!["sync", "--push"],
+    ] {
+        assert!(!run_pt(&dir, &args).status.success());
+    }
+    let help = run_pt(&dir, &["schema", "export", "--json"]);
+    assert!(String::from_utf8_lossy(&help.stdout).contains("projection"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+#[test]
+fn multiplayer_flags_fail_closed_and_help_matches_schema() {
+    let dir = temp_dir("approval");
+    let digest = "1".repeat(64);
+    assert!(run_pt(&dir, &["init"]).status.success());
+    for args in [
+        vec!["sync", "--apply"],
+        vec!["sync", "--confirm", &digest],
+        vec!["sync", "--push", "--apply", "--confirm", &digest],
+        vec!["sync", "--apply=false", "--confirm", &digest],
+        vec!["sync", "--apply", "--recover", "--confirm", &digest],
+        vec!["sync", "--apply", "--confirm", ""],
+        vec![
+            "sync",
+            "--apply",
+            "--confirm",
+            &digest,
+            "--confirm",
+            &digest,
+        ],
+        vec!["intake", "org/repo#5", "--operation", "bad"],
+        vec!["share", "1", "--dry-run", "--confirm", &digest],
+    ] {
+        assert!(!run_pt(&dir, &args).status.success(), "{args:?}");
+    }
+    for flag in ["--apply", "--push"] {
+        let output = run_pt(
+            &dir,
+            &["sync", "--repo", "org/repo", flag, "--confirm", &digest],
+        );
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("no approved operations"));
+    }
+    let schema = run_pt(&dir, &["schema", "sync", "--json"]);
+    assert!(schema.status.success());
+    let help = String::from_utf8_lossy(&schema.stdout);
+    assert!(help.contains("--apply") && help.contains("--confirm"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
