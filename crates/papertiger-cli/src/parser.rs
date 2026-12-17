@@ -1603,21 +1603,27 @@ fn parse_init(cur: &mut Cursor<'_>) -> PtResult<CliAction> {
 }
 fn parse_sync(cur: &mut Cursor<'_>) -> PtResult<CliAction> {
     let mut repo = None;
+    let mut confirm = None;
+    let mut apply = false;
     while let Some(tok) = cur.next() {
-        let (f, val) = split_flag(tok);
+        let (f, v) = split_flag(tok);
         match f {
-            "--recover" if val.is_none() && repo.is_none() && cur.next().is_none() => {
+            "--recover"
+                if v.is_none()
+                    && !apply
+                    && repo.is_none()
+                    && confirm.is_none()
+                    && cur.next().is_none() =>
+            {
                 return Ok(CliAction::Ops(Command::RecoverSync));
             }
-            "--repo" if repo.is_none() => repo = Some(take_val(f, val, cur)?.to_owned()),
-            other => {
-                return Err(PtError::invalid(format!(
-                    "unexpected argument '{other}' for sync"
-                )));
-            }
+            "--repo" if repo.is_none() => repo = Some(strict_val(f, v, cur)?.to_owned()),
+            "--apply" | "--push" if v.is_none() && !apply => apply = true,
+            "--confirm" if confirm.is_none() => confirm = Some(strict_val(f, v, cur)?.to_owned()),
+            _ => return Err(PtError::invalid("unexpected or repeated argument for sync")),
         }
     }
-    Ok(CliAction::Ops(Command::Sync { repo }))
+    Ok(CliAction::Ops(Command::github_sync(repo, apply, confirm)?))
 }
 
 fn parse_conflicts(cur: &mut Cursor<'_>) -> PtResult<CliAction> {
@@ -1985,6 +1991,9 @@ fn parse_intake(cur: &mut Cursor<'_>) -> PtResult<CliAction> {
             "--state" if req.state.is_none() => req.state = Some(strict_val(f, v, cur)?.into()),
             "--confirm" if req.confirm.is_none() => {
                 req.confirm = Some(strict_val(f, v, cur)?.into())
+            }
+            "--operation" if req.operation.is_none() => {
+                req.operation = Some(strict_val(f, v, cur)?.into())
             }
             "--attach" if req.attach.is_none() => {
                 req.attach = Some(parse_task_selector(strict_val(f, v, cur)?)?)

@@ -257,6 +257,7 @@ pub enum Command {
     Swoop(Box<crate::SwoopRequest>),
     Sync {
         repo: Option<String>,
+        apply: Option<String>,
     },
     Conflicts {
         include_resolved: bool,
@@ -293,6 +294,35 @@ pub enum Command {
     Schema {
         verb: Option<String>,
     },
+}
+
+impl Command {
+    /// Both transports must supply the switch AND the exact reviewed plan digest.
+    pub fn github_sync(
+        repo: Option<String>,
+        apply: bool,
+        confirm: Option<String>,
+    ) -> PtResult<Self> {
+        if let Some(slug) = &repo {
+            papertiger_core::RepoSlug::parse(slug)?;
+        }
+        if apply != confirm.is_some()
+            || confirm.as_ref().is_some_and(|s| {
+                s.len() != 64
+                    || !s
+                        .bytes()
+                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            })
+        {
+            return Err(PtError::invalid(
+                "delivery requires --apply --confirm PLAN_SHA256; omit both to pull only",
+            ));
+        }
+        Ok(Self::Sync {
+            repo,
+            apply: confirm,
+        })
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -450,15 +480,19 @@ pub fn execute_github(
             &ctx.resolve().db_path,
             &req,
         )?))),
-        Command::Sync { repo } => {
+        Command::Sync { repo, apply } => {
             let slug = resolve_github_repo(&ctx.cwd, repo.as_deref())?;
             let mut store = Store::open_read_write(ctx.resolve().db_path)?;
-            Ok(Outcome::Sync(sync_repository(
-                &mut store,
-                &ctx.session,
-                gh,
-                &slug,
-            )?))
+            Ok(Outcome::Sync(match apply {
+                Some(digest) => papertiger_github::apply_publication(
+                    &mut store,
+                    &ctx.session,
+                    gh,
+                    &slug,
+                    &digest,
+                )?,
+                None => sync_repository(&mut store, &ctx.session, gh, &slug)?,
+            }))
         }
         _ => Err(PtError::invalid("expected GitHub command")),
     }

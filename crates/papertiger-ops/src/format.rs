@@ -655,6 +655,12 @@ fn render_agent(outcome: &Outcome) -> String {
                     let _ = writeln!(out, "unknown: {}", key.url);
                 }
             }
+            if let Some(op) = &report.operation {
+                let _ = writeln!(
+                    out,
+                    "recover operation {op} by explicit identity; differences remain held for review"
+                );
+            }
             if let Some(raw) = &report.raw_digest {
                 let _ = writeln!(out, "body sha256:{raw}");
             }
@@ -678,11 +684,53 @@ fn render_agent(outcome: &Outcome) -> String {
             }
         }
         Outcome::Sync(s) => {
-            let _ = writeln!(
-                out,
-                "pull {}: conflicts={} obs={}",
-                s.repository, s.conflicts_detected, s.observations_updated
-            );
+            if let Some(hash) = &s.applying {
+                let _ = writeln!(
+                    out,
+                    "apply {} plan {}: created={} confirmed_existing={} confirmed_links={} uncertain={} received={} blocked={} deferred={} quarantined={}",
+                    s.repository,
+                    hash,
+                    s.created,
+                    s.confirmed_existing,
+                    s.confirmed_links,
+                    s.uncertain,
+                    s.received,
+                    s.blocked,
+                    s.deferred,
+                    s.quarantined
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "pull {}: conflicts={} obs={}",
+                    s.repository, s.conflicts_detected, s.observations_updated
+                );
+            }
+            for row in &s.operations {
+                let _ = writeln!(
+                    out,
+                    "  {} {:?} {:?} attempts={} plan={} ordinal={}",
+                    row.operation_id,
+                    row.kind,
+                    row.state,
+                    row.attempts,
+                    row.plan_digest,
+                    row.ordinal
+                );
+                if let Some(reason) = &row.reason {
+                    let _ = writeln!(out, "    {reason:?}");
+                }
+                if let Some(hint) = &row.recovery {
+                    let _ = writeln!(out, "    {hint}");
+                }
+            }
+            for key in &s.candidates {
+                let _ = writeln!(
+                    out,
+                    "  unverified candidate {} (issue ID {})",
+                    key.url, key.id
+                );
+            }
             for w in &s.warnings {
                 let _ = writeln!(out, "  warn: {w}");
             }

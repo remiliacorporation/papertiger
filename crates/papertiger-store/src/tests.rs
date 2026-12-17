@@ -1406,3 +1406,161 @@ fn proof_change_after_green_stales_receipt_until_fresh_pass() {
     assert_eq!(verify(&st), EvidenceApplicability::Current);
     crate::work_store::proof::require_current(st.conn(), 1).unwrap();
 }
+
+mod delivery_faults {
+    use super::*;
+    use papertiger_core::{Destination, IssueKey, OutboxState, RepoRef};
+    use serde_json::json;
+    fn destination() -> Destination {
+        Destination {
+            repo: RepoRef {
+                id: 42,
+                full_name: "team/fixture".into(),
+            },
+            visibility: "public".into(),
+        }
+    }
+    fn setup(st: &mut Store, s: &SessionInfo) -> String {
+        work_fixture(st);
+        let dest = destination();
+        let p = st.preview_publication(1, &dest).unwrap();
+        st.enqueue_publication(s, 1, &dest, &p.digest).unwrap();
+        st.delivery_statuses(&dest.repo.full_name, Some(&p.digest))
+            .unwrap()
+            .remove(0)
+            .operation_id
+    }
+    fn sync_mode(st: &Store) -> i64 {
+        st.conn()
+            .query_row("PRAGMA synchronous", [], |r| r.get(0))
+            .unwrap()
+    }
+    #[test]
+    fn crash_after_receipt_or_between_bind_and_ack_recovers_by_id() {
+        let dir = temp_dir("crash-receipt");
+        let db = dir.join("db.sqlite");
+        let (mut st, _) = Store::init(&db).unwrap();
+        let s = test_session("fixture");
+        let op_id = setup(&mut st, &s);
+        let dest = destination();
+        let p = st.begin_drain(&s).unwrap();
+        assert_eq!(sync_mode(&st), 2);
+        let op = st.send_candidate(&p, &op_id).unwrap();
+        let mut attempt = st.claim_send(&p, &op, &dest, None).unwrap().unwrap();
+        let key = IssueKey {
+            repository: dest.repo.clone(),
+            number: 27,
+            id: 9000000000,
+            node_id: "node-27".into(),
+            url: "https://github.com/team/fixture/issues/27".into(),
+        };
+        let request = attempt.take_request().unwrap();
+        assert_eq!(request.payload().repo(), &dest.repo);
+        st.record_receipt(&p, attempt, Some(key.clone())).unwrap();
+        drop(p);
+        drop(st);
+        let mut st = Store::open_read_write(&db).unwrap();
+        let p = st.begin_drain(&s).unwrap();
+        let current = st.send_candidate(&p, &op_id).unwrap();
+        assert_eq!(current.status().state, OutboxState::Received);
+        assert!(st.claim_send(&p, &current, &dest, None).is_err());
+        let id = current.source().binding_id;
+        let draft = st.public_draft(1).unwrap();
+        let mut obs = observation(id);
+        obs.raw_title = draft.title;
+        obs.body_digest = papertiger_core::sha256_hex(draft.body.as_bytes());
+        obs.raw_body = Some(draft.body);
+        obs.dialect = "plain".into();
+        obs.structured_complete = true;
+        obs.blocking_count = 0;
+        obs.coverage = json!({"gaps":[],"frontier":{}});
+        obs.relations = json!({"nodes":{key.id.to_string():{"key":key,"state":"open","gaps":[],"parent":null,"blockers":[],"children":[]}},"frontier":{},"dependency_cycles":[],"hierarchy_cycles":[]});
+        let mut moved = obs.clone();
+        moved.relations["nodes"][key.id.to_string()]["key"]["node_id"] = json!("other");
+        assert!(st.confirm_create(&p, &current, &moved).is_err());
+        st.conn().execute_batch("CREATE TEMP TRIGGER fail_ack BEFORE UPDATE OF state ON sync_outbox WHEN NEW.state='done' BEGIN SELECT RAISE(ABORT,'injected crash at ack'); END;").unwrap();
+        assert!(st.confirm_create(&p, &current, &obs).is_err());
+        assert!(st.observed_revision(id).unwrap().is_none());
+        assert_eq!(st.binding_by_id(id).unwrap().unwrap().remote_issue_id, None);
+        assert_eq!(
+            st.send_candidate(&p, &op_id).unwrap().status().state,
+            OutboxState::Received
+        );
+        drop(p);
+        drop(st);
+        let mut st = Store::open_read_write(&db).unwrap();
+        let p = st.begin_drain(&s).unwrap();
+        let op = st.send_candidate(&p, &op_id).unwrap();
+        assert!(st.confirm_create(&p, &op, &obs).unwrap());
+        assert!(st.confirm_create(&p, &op, &obs).is_err());
+        let b = st.binding_by_id(id).unwrap().unwrap();
+        assert_eq!(b.remote_issue_id, Some(key.id));
+        assert_eq!(b.base_revision, Some(draft.revision));
+        assert!(st.conn().query_row("SELECT count(*)=1 AND max(attempt)=1 AND max(result)='confirmed' FROM sync_attempts",[],|r|r.get::<_,bool>(0)).unwrap());
+        st.end_drain(p).unwrap();
+        assert_eq!(sync_mode(&st), 1);
+        assert!(st.audit(true).unwrap().ok);
+        drop(st);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn payload_drift_quarantines_even_before_first_attempt() {
+        for change in [
+            "payload_json='{}'",
+            "plan_json='{}'",
+            "payload_digest='unknown'",
+            "approval_generation=approval_generation+1",
+            "expected_revision='bad'",
+        ] {
+            let mut st = Store::open_in_memory().unwrap();
+            let s = test_session("fixture");
+            let id = setup(&mut st, &s);
+            st.conn()
+                .execute(&format!("UPDATE sync_outbox SET {change}"), [])
+                .unwrap();
+            let p = st.begin_drain(&s).unwrap();
+            assert!(st.begin_drain(&s).is_err());
+            let op = st.send_candidate(&p, &id).unwrap();
+            assert!(
+                st.claim_send(&p, &op, &destination(), None)
+                    .unwrap()
+                    .is_none()
+            );
+            let held = st.send_candidate(&p, &id).unwrap();
+            assert_eq!(held.status().state, OutboxState::Quarantined);
+            assert_eq!(held.status().attempts, 0);
+            st.end_drain(p).unwrap();
+        }
+    }
+    #[test]
+    fn failed_receipt_commit_becomes_uncertain_and_releases_owner() {
+        let mut st = Store::open_in_memory().unwrap();
+        let s = test_session("fixture");
+        let id = setup(&mut st, &s);
+        st.conn().execute_batch("CREATE TEMP TRIGGER fail_receipt BEFORE UPDATE ON sync_attempts WHEN NEW.result='received' BEGIN SELECT RAISE(ABORT,'injected receipt commit failure'); END;").unwrap();
+        let result = st.with_drain(&s, |st, p| {
+            let op = st.send_candidate(p, &id)?;
+            let mut send = st.claim_send(p, &op, &destination(), None)?.unwrap();
+            send.take_request()?;
+            st.record_receipt(
+                p,
+                send,
+                Some(IssueKey {
+                    repository: destination().repo,
+                    number: 8,
+                    id: 9,
+                    node_id: "node".into(),
+                    url: "https://github.com/team/fixture/issues/8".into(),
+                }),
+            )
+        });
+        assert!(result.is_err());
+        let p = st.begin_drain(&s).unwrap();
+        let op = st.send_candidate(&p, &id).unwrap();
+        assert_eq!(op.status().state, OutboxState::Uncertain);
+        assert!(op.receipt().is_none());
+        assert_eq!(op.status().attempts, 1);
+        assert!(st.claim_send(&p, &op, &destination(), None).is_err());
+        st.end_drain(p).unwrap();
+    }
+}

@@ -1,7 +1,8 @@
 //! Persistent multiplayer work contracts, bindings, base revisions, remote observations,
-//! conflicts and inert legacy outbox.
+//! conflicts and exclusive approved delivery.
 
 use std::collections::BTreeSet;
+pub mod delivery;
 pub(crate) mod proof;
 pub(crate) mod publication;
 mod reconcile;
@@ -288,6 +289,15 @@ impl Store {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_sql_err)?;
+        if self.path == std::path::Path::new(":memory:")
+            && tx
+                .query_row("SELECT EXISTS(SELECT 1 FROM sync_drainer)", [], |r| {
+                    r.get::<_, bool>(0)
+                })
+                .map_err(map_sql_err)?
+        {
+            return Err(PtError::busy("delivery in progress"));
+        }
         tx.execute("DELETE FROM sync_drainer", [])
             .map_err(map_sql_err)?;
         let count = tx

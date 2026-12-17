@@ -297,6 +297,7 @@ pub struct IntakeRequest {
     pub scan: bool,
     pub state: Option<String>,
     pub attach: Option<i64>,
+    pub operation: Option<String>,
     pub create: bool,
     pub plan: Option<String>,
     pub kind: Option<TaskKind>,
@@ -315,6 +316,7 @@ pub struct IntakeReport {
     pub target: Option<AdmissionTarget>,
     pub adopt_plain: bool,
     pub admission: Option<AdmissionReceipt>,
+    pub operation: Option<String>,
 }
 impl IntakeRequest {
     pub fn validate(&self) -> PtResult<Option<AdmissionTarget>> {
@@ -323,6 +325,15 @@ impl IntakeRequest {
                 "use one issue or --repo OWNER/REPO --scan; attach or create only with a single issue",
             )
         };
+        if let Some(op) = &self.operation
+            && (self.attach.is_none()
+                || self.adopt_plain
+                || self.scan
+                || self.create
+                || papertiger_core::validate_uuid_v7(op).is_err())
+        {
+            return Err(bad());
+        }
         if self.scan {
             RepoSlug::parse(self.repo.as_deref().ok_or_else(bad)?)?;
             if self.issue.is_some()
@@ -429,6 +440,7 @@ pub fn intake(
         target: target.clone(),
         adopt_plain: req.adopt_plain,
         admission: None,
+        operation: req.operation.clone(),
     };
     if let Some(target) = target {
         let input = IssueAdmission {
@@ -439,12 +451,25 @@ pub fn intake(
             adopt_plain: req.adopt_plain,
             expected: req.confirm.clone().unwrap_or_default(),
         };
-        let digest = Store::open_read_only(db)?.admission_digest(&input)?;
+        let preview = Store::open_read_only(db)?;
+        let digest = if let Some(op) = &req.operation {
+            if gh.repository(repo.as_str())?.key != input.key.repository {
+                return Err(PtError::conflict("recovery repository changed"));
+            }
+            preview.operation_admission_digest(op, &input)?
+        } else {
+            preview.admission_digest(&input)?
+        };
         if req.confirm.is_some() {
             if input.expected != digest {
                 return Err(PtError::stale("intake preview changed; preview again"));
             }
-            report.admission = Some(Store::open_read_write(db)?.admit_issue(session, &input)?);
+            let mut store = Store::open_read_write(db)?;
+            report.admission = Some(if let Some(op) = &req.operation {
+                store.admit_operation(session, op, &input)?
+            } else {
+                store.admit_issue(session, &input)?
+            });
         }
         report.snapshot_digest = Some(digest);
     }

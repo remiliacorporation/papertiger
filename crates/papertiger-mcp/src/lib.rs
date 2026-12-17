@@ -121,11 +121,11 @@ fn sync_properties() -> Value {
     for (ty, keys) in [
         (
             "string",
-            "id ref base conflict_id resolution rev repo issue attach parent plan kind confirm since",
+            "id ref base conflict_id resolution rev repo issue attach parent plan kind confirm since operation",
         ),
         (
             "boolean",
-            "refresh revoke dry_run recover create scan adopt_plain",
+            "refresh revoke dry_run recover create scan adopt_plain apply",
         ),
         ("object", "instructions value fields snapshot"),
     ] {
@@ -254,7 +254,7 @@ fn handle_tools_list() -> Value {
             },
             {
                 "name": "pt_sync",
-                "description": "Pull GitHub observations only (default) or list local conflicts. Swoop scans PRs read-only. Intake observes issues; confirm a single preview to admit. Local recover revokes approvals; Public edits stay local. Share previews via GET; confirmation queues only.",
+                "description": "Pull GitHub observations only (default) or list local conflicts. Swoop scans PRs read-only. Intake observes issues; confirm a single preview to admit. Local recover revokes approvals; Public edits stay local. Share previews via GET; confirmation queues only. Explicit sync with apply:true and confirm:PLAN_SHA256 delivers just that approval. Recover an uncertain create via intake with attach and operation, then confirm the snapshot.",
                 "inputSchema": {
                     "type": "object",
                     "properties": sync_properties(),"additionalProperties":false
@@ -544,6 +544,8 @@ fn sync_command(args: &Value) -> PtResult<Command> {
         rev: Option<String>,
         dry_run: Option<bool>,
         recover: Option<bool>,
+        apply: Option<bool>,
+        operation: Option<String>,
         issue: Option<String>,
         attach: Option<String>,
         parent: Option<String>,
@@ -657,17 +659,23 @@ fn sync_command(args: &Value) -> PtResult<Command> {
             include_resolved: false,
         }),
         Action::Sync
-            if map
-                .keys()
-                .all(|k| matches!(k.as_str(), "action" | "repo" | "recover")) =>
+            if map.keys().all(|k| {
+                matches!(
+                    k.as_str(),
+                    "action" | "repo" | "recover" | "apply" | "confirm"
+                )
+            }) =>
         {
             if a.recover == Some(true) {
-                if a.repo.is_some() {
+                if a.repo.is_some() || a.apply.is_some() || a.confirm.is_some() {
                     return Err(bad());
                 }
                 Ok(Command::RecoverSync)
             } else {
-                Ok(Command::Sync { repo: a.repo })
+                if a.apply.is_some() && (a.recover.is_some() || !map.contains_key("action")) {
+                    return Err(bad());
+                }
+                Command::github_sync(a.repo, a.apply.unwrap_or(false), a.confirm)
             }
         }
         Action::Swoop
@@ -703,6 +711,7 @@ fn sync_command(args: &Value) -> PtResult<Command> {
                         | "state"
                         | "confirm"
                         | "adopt_plain"
+                        | "operation"
                 )
             }) =>
         {
@@ -722,6 +731,7 @@ fn sync_command(args: &Value) -> PtResult<Command> {
                 attach: a.attach.as_deref().map(parse_task_selector).transpose()?,
                 confirm: a.confirm,
                 adopt_plain: a.adopt_plain.unwrap_or(false),
+                operation: a.operation,
             };
             req.validate()?;
             Ok(Command::Intake(Box::new(req)))

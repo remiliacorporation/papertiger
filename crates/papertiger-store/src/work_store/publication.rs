@@ -7,6 +7,8 @@ use papertiger_core::{
 use std::collections::{BTreeMap, VecDeque};
 
 pub(crate) fn quarantine(db: &Connection, task: i64) -> PtResult<()> {
+    // The durable attempt is the point of no return. A concurrent edit cannot recall it.
+    if db.query_row("WITH RECURSIVE tree(id) AS (SELECT ?1 UNION SELECT task_id FROM tasks JOIN tree ON parent_id=tree.id), touched AS (SELECT binding_id FROM work_bindings JOIN task_work_bindings USING(work_uid) WHERE task_id IN tree) SELECT EXISTS(SELECT 1 FROM sync_outbox WHERE state='sending' AND (binding_id IN touched OR target_binding_id IN touched))",[task],|r|r.get::<_,bool>(0)).map_err(map_sql_err)?{return Err(PtError::busy("publication already in flight; request cannot be recalled, retry edit after readback"));}
     db.execute("WITH RECURSIVE tree(id) AS (SELECT ?1 UNION SELECT task_id FROM tasks JOIN tree ON parent_id=tree.id)
     UPDATE work_items SET public_generation=public_generation+1 WHERE work_uid IN (SELECT work_uid FROM task_work_bindings WHERE task_id IN tree)",[task]).map_err(map_sql_err)?;
     db.execute("WITH RECURSIVE tree(id) AS (SELECT ?1 UNION SELECT task_id FROM tasks JOIN tree ON parent_id=tree.id),
@@ -38,7 +40,7 @@ pub(super) fn guard_bytes(db: &Connection, text: &str) -> PtResult<()> {
     if db.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE length(session_key)>0 AND (instr(?1,session_key)>0 OR instr(?2,session_key)>0))",params![text,decoded],|r|r.get::<_,bool>(0)).map_err(map_sql_err)?{return Err(PtError::leak("public bytes contain a known session identifier"));}
     Ok(())
 }
-fn load(db: &Connection, seq: i64) -> PtResult<Option<PublicDraft>> {
+pub(super) fn load(db: &Connection, seq: i64) -> PtResult<Option<PublicDraft>> {
     let row=db.query_row("SELECT publication_state,public_generation,revision_digest,contract_json FROM tasks JOIN task_work_bindings USING(task_id) JOIN work_items USING(work_uid) WHERE seq=?1",[seq],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get::<_,String>(3)?))).optional().map_err(map_sql_err)?;
     let Some((state, generation, revision, json)) = row else {
         return Ok(None);
@@ -283,7 +285,7 @@ fn list(db: &Connection, sql: &str, id: i64) -> PtResult<Vec<i64>> {
         .collect::<rusqlite::Result<_>>()
         .map_err(map_sql_err)
 }
-fn compile_plan(db: &Connection, root: i64, dest: &Destination) -> PtResult<Plan> {
+pub(super) fn compile_plan(db: &Connection, root: i64, dest: &Destination) -> PtResult<Plan> {
     let repo = &dest.repo.full_name;
     if dest.repo.id<=0 || !matches!(dest.visibility.as_str(),"public"|"internal"|"private") || db.query_row("SELECT EXISTS(SELECT 1 FROM work_bindings WHERE (repository=?1 AND repository_id!=?2) OR (repository_id=?2 AND repository!=?1)) OR EXISTS(SELECT 1 FROM meta WHERE key='sync_restore_required')",params![repo,dest.repo.id],|r|r.get::<_,bool>(0)).map_err(map_sql_err)? {return Err(PtError::conflict("review destination identity or recover restored authority first"));}
     let mut p = Plan {
@@ -338,8 +340,8 @@ fn compile_plan(db: &Connection, root: i64, dest: &Destination) -> PtResult<Plan
         };
         let structural = db
             .query_row(
-                "SELECT coalesce(last_structural_event_id,0) FROM task_summary WHERE task_id=?1",
-                [task.task_id],
+                "SELECT coalesce(max(event_id),0) FROM canonical_events WHERE entity_seq=?1 AND kind IN ('add','dep_add','dep_remove','tag_add','tag_remove','public_edit','public_reconciled')",
+                [task.seq],
                 |r| r.get(0),
             )
             .map_err(map_sql_err)?;
@@ -438,7 +440,7 @@ impl Store {
         if expected != hash {
             return Err(PtError::stale("publication plan changed; preview again"));
         }
-        if db.query_row("SELECT EXISTS(SELECT 1 FROM sync_outbox WHERE plan_digest=?1 AND state IN ('pending','blocked','deferred'))",[&hash],|r|r.get::<_,bool>(0)).map_err(map_sql_err)?{return Ok(p.report(hash,true));}
+        if db.query_row("SELECT EXISTS(SELECT 1 FROM sync_outbox WHERE plan_digest=?1 AND state NOT IN ('superseded','quarantined'))",[&hash],|r|r.get::<_,bool>(0)).map_err(map_sql_err)?{return Ok(p.report(hash,true));}
         let mut ids = vec![0];
         for slot in &p.slots {
             let mut c = load(&db, slot.seq)?

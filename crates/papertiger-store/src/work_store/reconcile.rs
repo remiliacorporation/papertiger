@@ -67,7 +67,7 @@ fn local(db: &Connection, b: &WorkBinding) -> PtResult<(i64, WorkContract, Strin
     let (seq,raw,state)=db.query_row("SELECT seq,contract_json,publication_state FROM tasks JOIN task_work_bindings USING(task_id) JOIN work_items USING(work_uid) WHERE work_uid=?1",[&b.work_uid],|r|Ok((r.get(0)?,r.get::<_,String>(1)?,r.get(2)?))).map_err(map_sql_err)?;
     Ok((seq, serde_json::from_str(&raw)?, state))
 }
-fn project(
+pub(super) fn project(
     db: &Connection,
     b: &WorkBinding,
     o: &WorkObservation,
@@ -179,7 +179,7 @@ fn persist(
     )?;
     Ok(())
 }
-fn confirm(
+pub(super) fn confirm(
     db: &Connection,
     b: &WorkBinding,
     o: &WorkObservation,

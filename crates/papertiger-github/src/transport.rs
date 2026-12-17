@@ -1,8 +1,9 @@
-//! GitHub.com REST reads via a bounded, typed command surface. No shell, prompts or writes.
+//! GitHub.com REST reads and single-use admitted additive writes. No shell or prompts.
 use papertiger_core::{
     Coverage, IssueEdge, IssueKey, IssueState, PtError, PtResult, RepoRef, RepoSlug, parse_rfc3339,
     work::ObservedPr,
 };
+use papertiger_store::work_store::delivery::AuthorizedPost;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use std::{
@@ -34,6 +35,7 @@ pub struct RemoteIssueSnapshot {
     pub blocked_by: Coverage<Vec<IssueEdge>>,
 }
 pub trait GitHubTransport {
+    fn post(&self, request: AuthorizedPost) -> PtResult<IssueKey>;
     fn branch_tip(&self, repo: &str, branch: &str) -> PtResult<String>;
     fn pull_reads(&self) -> PtResult<&dyn crate::pulls::PullReads>;
     fn repository(&self, repo: &str) -> PtResult<RepoInfo>;
@@ -47,14 +49,35 @@ pub trait GhRunner {
 pub struct ProcessGh;
 impl GhRunner for ProcessGh {
     fn run(&self, args: &[&str], stdin: Option<&[u8]>) -> PtResult<Vec<u8>> {
-        if stdin.is_some() {
-            return Err(PtError::invalid("GitHub writes disabled"));
-        }
-        let out = Command::new("gh")
+        use std::{io::Write, process::Stdio};
+        let mut child = Command::new("gh")
             .args(args)
             .env("GH_PROMPT_DISABLED", "1")
-            .output()
+            .stdin(if stdin.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
             .map_err(|e| PtError::external(format!("failed to run gh api: {e}")))?;
+        let input = if let Some(bytes) = stdin {
+            child
+                .stdin
+                .take()
+                .ok_or_else(|| PtError::external("missing gh input pipe"))
+                .and_then(|mut pipe| {
+                    pipe.write_all(bytes)
+                        .map_err(|_| PtError::external("gh input failed; outcome uncertain"))
+                })
+        } else {
+            Ok(())
+        };
+        let out = child
+            .wait_with_output()
+            .map_err(|e| PtError::external(format!("gh api wait failed: {e}")))?;
+        input?;
         if !out.status.success() {
             return Err(PtError::external(format!("gh api failed: {}", out.status)));
         }
@@ -320,6 +343,39 @@ impl<R: GhRunner> GhCliTransport<R> {
     }
 }
 impl<R: GhRunner> GitHubTransport for GhCliTransport<R> {
+    fn post(&self, request: AuthorizedPost) -> PtResult<IssueKey> {
+        let payload = request.payload();
+        let (path, bytes) = payload.request()?;
+        let args = [
+            "api",
+            "--hostname",
+            "github.com",
+            "--method",
+            "POST",
+            &path,
+            "-H",
+            "Accept: application/vnd.github+json",
+            "-H",
+            "X-GitHub-Api-Version: 2022-11-28",
+            "--input",
+            "-",
+        ];
+        self.requests.set(self.requests.get() + 1);
+        let out = self.runner.run(&args, Some(&bytes))?;
+        if let Some((source, _)) = payload.endpoints() {
+            // Some additive endpoints have no response body. This acknowledges only
+            // transport success; both endpoints must still be verified through GET.
+            if !out.is_empty()
+                && !serde_json::from_slice::<Value>(&out).is_ok_and(|v| v.is_object())
+            {
+                return Err(malformed());
+            }
+            return Ok(source.clone());
+        }
+        let v: Value = serde_json::from_slice(&out).map_err(|_| malformed())?;
+        issue_key(&v, payload.repo())
+    }
+
     fn pull_reads(&self) -> PtResult<&dyn crate::pulls::PullReads> {
         Ok(self)
     }

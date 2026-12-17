@@ -3,7 +3,7 @@ use std::sync::Mutex;
 
 use papertiger_core::{
     ErrorCode, Priority, ProvenanceSource, PtError, PtResult, SessionInfo, TaskKind,
-    render_github_markdown, work::ObservedPr,
+    work::ObservedPr,
 };
 use papertiger_store::Store;
 use papertiger_store::mutate::{FinishTask, NewPlan, NewTask, TaskEdit};
@@ -49,8 +49,10 @@ fn snapshot(repo: &str, rid: i64, n: i64) -> RemoteIssueSnapshot {
         parent: Coverage::Complete(None),
     }
 }
+mod delivery;
 #[derive(Default)]
 struct MockState {
+    delivery: delivery::Writer,
     issues: BTreeMap<(i64, i64), RemoteIssueSnapshot>,
 }
 #[derive(Default)]
@@ -58,6 +60,12 @@ struct MockGitHub {
     state: Mutex<MockState>,
 }
 impl GitHubTransport for MockGitHub {
+    fn post(
+        &self,
+        request: papertiger_store::work_store::delivery::AuthorizedPost,
+    ) -> PtResult<IssueKey> {
+        GhCliTransport::new(self).post(request)
+    }
     fn branch_tip(&self, _repo: &str, _branch: &str) -> PtResult<String> {
         Ok("a".repeat(40))
     }
@@ -118,7 +126,9 @@ fn sess(actor: &str) -> SessionInfo {
 #[test]
 fn hostile_zero_lock_in_multiplayer_acceptance_suite() {
     let repo = "remilia/shared-repo";
-    let mut store = Store::open_in_memory().unwrap();
+    let dir = std::env::temp_dir().join(papertiger_core::new_uuid_v7());
+    let db = dir.join("planner.sqlite");
+    let (mut store, _) = Store::init(&db).unwrap();
     let onno = sess("onno");
     store
         .plan_add(
@@ -225,7 +235,7 @@ fn hostile_zero_lock_in_multiplayer_acceptance_suite() {
     store
         .task_start(&onno, public_children[1], None, false)
         .unwrap();
-    let gh = MockGitHub::default();
+    let gh = MockGitHub::writer(repo);
     let entries = std::iter::once(root)
         .chain(public_children.iter().copied())
         .collect::<Vec<_>>();
@@ -249,39 +259,60 @@ fn hostile_zero_lock_in_multiplayer_acceptance_suite() {
     let preview = store.preview_publication(root, &dest).unwrap();
     assert_eq!(preview.excluded, 2);
     assert_eq!(preview.actions.len(), 20);
-    for (idx, seq) in entries.into_iter().enumerate() {
-        let contract = store.public_draft(seq).unwrap().contract;
-        let number = idx as i64 + 1;
-        let node_id = format!("node_1_{number}");
-        let url = format!("https://github.com/{repo}/issues/{number}");
-        store
-            .insert_confirmed_binding(
-                &contract.uid,
-                &papertiger_store::work_store::ConfirmedIssue {
-                    repository: repo,
-                    repository_id: 1,
-                    issue_id: 7000000000 + number,
-                    number,
-                    node_id: &node_id,
-                    url: &url,
-                },
-            )
-            .unwrap();
-        let mut snap = snapshot(repo, 1, number);
-        snap.body = Some(render_github_markdown(&contract).unwrap());
-        snap.title = contract.title;
-        if number == 3 {
-            snap.blocked_by = Coverage::Complete(vec![edge(repo, 1, 2)]);
-        }
-        if number == 1 {
-            snap.sub_issues = Coverage::Complete((2..=10).map(|n| edge(repo, 1, n)).collect());
-        }
-        gh.state.lock().unwrap().issues.insert((1, number), snap);
-    }
+    let api = GhCliTransport::new(&gh);
     for _ in 0..2 {
-        let report = sync_repository(&mut store, &onno, &gh, repo).unwrap();
+        store
+            .enqueue_publication(&onno, root, &dest, &preview.digest)
+            .unwrap();
+    }
+    gh.fault(1, delivery::Fault::LostResponse);
+    let failed = crate::apply_publication(&mut store, &onno, &api, repo, &preview.digest).unwrap();
+    assert_eq!(failed.uncertain, 1);
+    assert_eq!(failed.blocked, 10);
+    assert_eq!(failed.deferred, 9);
+    assert_eq!(failed.candidates.len(), 1);
+    for _ in 0..2 {
+        let pull = sync_repository(&mut store, &onno, &api, repo).unwrap();
+        assert_eq!(pull.operations.len(), 20);
+        assert_eq!(gh.posts().len(), 1);
+    }
+    let mut recovery = IntakeRequest {
+        issue: Some(format!("{repo}#1")),
+        attach: Some(root),
+        operation: Some(failed.operations[0].operation_id.clone()),
+        ..Default::default()
+    };
+    recovery.confirm = intake(&api, &onno, &db, &recovery).unwrap().snapshot_digest;
+    assert!(
+        intake(&api, &onno, &db, &recovery)
+            .unwrap()
+            .admission
+            .is_some()
+    );
+    let result = crate::apply_publication(&mut store, &onno, &api, repo, &preview.digest).unwrap();
+    assert_eq!(result.created, 9, "{result:?}");
+    assert_eq!(result.confirmed_links, 10, "{result:?}");
+    assert!(
+        result
+            .operations
+            .iter()
+            .all(|o| o.state == papertiger_core::OutboxState::Done && o.attempts == 1)
+    );
+    assert_eq!(gh.posts().len(), 20);
+    for _ in 0..2 {
+        let report = sync_repository(&mut store, &onno, &api, repo).unwrap();
         assert_eq!(report.observations_updated, 10);
-        assert_eq!(store.list_work_conflicts(false).unwrap().len(), 10);
+        assert!(store.list_work_conflicts(false).unwrap().is_empty());
+    }
+    for (i, seq) in entries.iter().enumerate() {
+        let b = store
+            .find_binding_by_remote_number("github", repo, i as i64 + 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            store.get_work_item(&b.work_uid).unwrap().unwrap().task_seq,
+            *seq
+        );
     }
     // Verify ZERO Papertiger markup, handles, or private notes leaked to any GitHub issue!
     {
@@ -370,6 +401,26 @@ fn hostile_zero_lock_in_multiplayer_acceptance_suite() {
         )
         .unwrap();
 
+    store
+        .edit_public(
+            &onno,
+            public_children[0],
+            &papertiger_core::PublicEdit {
+                title: Some("Zero-copy decoding".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    store
+        .edit_public(
+            &onno,
+            public_children[1],
+            &papertiger_core::PublicEdit {
+                outcome: Some("Vectorized decoding".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
     let before = gh.state.lock().unwrap().issues.clone();
     let report = sync_repository(&mut store, &onno, &gh, repo).unwrap();
     assert_eq!(gh.state.lock().unwrap().issues, before);
@@ -391,8 +442,16 @@ fn hostile_zero_lock_in_multiplayer_acceptance_suite() {
         .get_work_item_for_task(public_children[0])
         .unwrap()
         .unwrap();
-    assert_eq!(rec2.contract.title, "Milestone 2");
-    assert!(rec2.contract.acceptance.is_empty());
+    assert_eq!(rec2.contract.title, "Zero-copy decoding");
+    assert_eq!(rec2.contract.acceptance[0].text, "Handle EOF cleanly");
+    assert_eq!(gh.fetch_issue(repo, 2).unwrap().title, "Milestone 2");
+    assert!(
+        store
+            .list_work_conflicts(false)
+            .unwrap()
+            .iter()
+            .any(|c| c.field == "outcome")
+    );
     assert_eq!(
         store.load_task(public_children[0]).unwrap().title,
         "Public milestone 1 (zero-copy)"
@@ -439,6 +498,20 @@ fn hostile_zero_lock_in_multiplayer_acceptance_suite() {
             .unwrap()
             .contains("exponential backoff")
     );
+    let mut create = IntakeRequest {
+        issue: Some(format!("{repo}#99")),
+        create: true,
+        plan: Some("multiplayer".into()),
+        kind: Some(TaskKind::Feature),
+        parent: Some(root),
+        ..Default::default()
+    };
+    create.confirm = intake(&gh, &onno, &db, &create).unwrap().snapshot_digest;
+    let imported = intake(&gh, &onno, &db, &create).unwrap().admission.unwrap();
+    assert!(!imported.existing);
+    assert!(store.audit(true).unwrap().ok);
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

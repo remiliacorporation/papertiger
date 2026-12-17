@@ -16,6 +16,17 @@ pub struct SyncReport {
     pub conflicts_detected: usize,
     pub observations_updated: usize,
     pub warnings: Vec<String>,
+    pub applying: Option<String>,
+    pub operations: Vec<papertiger_core::DeliveryStatus>,
+    pub created: usize,
+    pub confirmed_existing: usize,
+    pub confirmed_links: usize,
+    pub uncertain: usize,
+    pub received: usize,
+    pub blocked: usize,
+    pub deferred: usize,
+    pub quarantined: usize,
+    pub candidates: Vec<IssueKey>,
 }
 
 pub(crate) fn bound_key(b: &WorkBinding) -> PtResult<IssueKey> {
@@ -56,6 +67,9 @@ pub fn sync_repository(
     let mut cache = BTreeMap::new();
     let mut failure = None;
     for b in store.list_work_bindings(GITHUB_BACKEND, repository)? {
+        if b.identity_state == IdentityState::Pending {
+            continue;
+        }
         if b.identity_state != IdentityState::Confirmed {
             report
                 .warnings
@@ -108,7 +122,21 @@ pub fn sync_repository(
     if let Some(err) = failure {
         return Err(err);
     }
+    report.load_queue(store)?;
     Ok(report)
+}
+impl SyncReport {
+    pub(crate) fn load_queue(&mut self, store: &Store) -> PtResult<()> {
+        use papertiger_core::OutboxState::*;
+        self.operations = store.delivery_statuses(&self.repository, self.applying.as_deref())?;
+        let count = |state| self.operations.iter().filter(|o| o.state == state).count();
+        self.uncertain = count(Uncertain);
+        self.received = count(Received);
+        self.blocked = count(Blocked);
+        self.deferred = count(Deferred);
+        self.quarantined = count(Quarantined);
+        Ok(())
+    }
 }
 pub fn resolve_conflict(
     store: &mut Store,
