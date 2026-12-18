@@ -306,9 +306,21 @@ fn redtape_rv1_renderer_and_comment_folds_are_lossless_and_deterministic() {
         needs_uids: vec![],
     };
     let md = render_redtape_rv1_markdown(&contract).unwrap();
-    assert!(md.contains("### What\n\nReject edited pins"));
-    assert!(md.contains("### Scope\n\n- Where: stack/redtape/scripts/issue-pin.mjs"));
-    assert!(md.contains("### Done-check\n\n```sh\nbun test stack/redtape/scripts/issue-pin.test.mjs\n```\n\nExit 0.\n"));
+    assert!(md.contains("> **Task:** `harden-redtape-pin-parser`"));
+    assert!(md.contains(
+        "> **Model:** `t2` · **Settlement:** `agent` · **Size:** `S` · **Proof:** `unit test`"
+    ));
+    assert!(md.contains("> **Needs:** none"));
+    assert!(md.contains("## What\n\nReject edited pins"));
+    assert!(md.contains("## Scope\n\n- **Where** — `stack/redtape/scripts/issue-pin.mjs`"));
+    assert!(md.contains("## Done-check\n\n```sh\nbun test stack/redtape/scripts/issue-pin.test.mjs\n```\n\nExit 0.\n"));
+    let parsed_rv1 = parse_issue_body(&md, &["task".into()]);
+    assert_eq!(parsed_rv1.analysis.dialect, BodyDialect::RedtapeHand);
+    assert!(parsed_rv1.analysis.unknown_ranges.is_empty());
+    assert_eq!(
+        parsed_rv1.scope,
+        vec!["stack/redtape/scripts/issue-pin.mjs"]
+    );
 
     let digest = "a".repeat(64);
     let base = "b".repeat(40);

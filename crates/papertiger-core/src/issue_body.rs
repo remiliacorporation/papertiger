@@ -129,6 +129,31 @@ impl IssueFormat {
     }
 }
 
+fn task_slug(title: &str) -> String {
+    let mut slug = String::new();
+    let mut prev_dash = false;
+    for ch in title.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !slug.is_empty() && !prev_dash {
+            slug.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = slug.trim_end_matches('-');
+    if trimmed.is_empty() {
+        "task".into()
+    } else {
+        trimmed
+            .chars()
+            .take(64)
+            .collect::<String>()
+            .trim_end_matches('-')
+            .to_owned()
+    }
+}
+
 pub fn render_redtape_rv1_markdown(contract: &WorkContract) -> PtResult<String> {
     contract.validate_public()?;
     if contract.verification.is_empty() {
@@ -142,23 +167,43 @@ pub fn render_redtape_rv1_markdown(contract: &WorkContract) -> PtResult<String> 
             "redtape Done-check command must be non-empty and must not contain triple backticks",
         ));
     }
-    let mut out = format!("### What\n\n{}\n", contract.outcome);
+    let slug = task_slug(&contract.title);
+    let proof = contract
+        .proof
+        .first()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unit test");
+    let mut out = format!(
+        "> **Task:** `{slug}`\n> **Priority:** `prio:p2`\n> **Model:** `t2` · **Settlement:** `agent` · **Size:** `S` · **Proof:** `{proof}`\n> **Needs:** none\n\n## What\n\n{}\n",
+        contract.outcome
+    );
     if !contract.scope.is_empty() {
-        out.push_str("\n### Scope\n\n");
-        out.push_str(&format!("- Where: {}\n", contract.scope.join(", ")));
+        let paths = contract
+            .scope
+            .iter()
+            .map(|p| format!("`{p}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push_str("\n## Scope\n\n");
+        out.push_str(&format!("- **Where** — {paths}\n"));
+        out.push_str("- **Out of scope** — Changes outside the listed scope.\n");
     }
     if !contract.acceptance.is_empty() {
-        out.push_str("\n### Acceptance\n\n");
+        out.push_str("\n## Acceptance\n\n");
         for item in &contract.acceptance {
             out.push_str(&format!("- {}\n", item.text));
         }
     }
-    out.push_str("\n### Done-check\n\n```sh\n");
+    out.push_str("\n## Done-check\n\n```sh\n");
     out.push_str(command);
     out.push_str("\n```\n\nExit 0.\n");
     require_leak_free("redtape issue body", &out)?;
     let parsed = parse_issue_body(&out, &["task".to_string()]);
-    if parsed.analysis.dialect != BodyDialect::RedtapeForm
+    if parsed.analysis.dialect != BodyDialect::RedtapeHand
+        || !parsed.analysis.unknown_ranges.is_empty()
+        || parsed.outcome != contract.outcome
+        || parsed.scope != contract.scope
         || parsed
             .analysis
             .done_check
@@ -499,6 +544,53 @@ fn done_check(section: &Section) -> Option<DoneCheck> {
     })
 }
 
+fn split_scope_label(value: &str) -> Option<(&str, &str)> {
+    for sep in [':', '\u{2014}'] {
+        if let Some((label, rest)) = value.split_once(sep) {
+            let normalized = label.trim().trim_matches('*').trim().to_ascii_lowercase();
+            if matches!(normalized.as_str(), "where" | "creates" | "out of scope") {
+                return Some((label, rest));
+            }
+        }
+    }
+    None
+}
+
+fn parse_rv1_callout(prefix: &str, out: &mut ParsedGitHubIssue) -> bool {
+    let mut recognized = false;
+    for raw in prefix.lines() {
+        let line = raw.trim();
+        if line.is_empty() || (line.starts_with("<!--") && line.ends_with("-->")) {
+            continue;
+        }
+        let Some(quoted) = line.strip_prefix('>') else {
+            return false;
+        };
+        let content = quoted.trim();
+        if !content.starts_with("**") {
+            return false;
+        }
+        recognized = true;
+        if let Some(rest) = content.strip_prefix("**Spec:**") {
+            let val = rest.trim().trim_matches('`').trim();
+            if !val.is_empty() && !val.eq_ignore_ascii_case("none") {
+                out.analysis.spec = Some(val.into());
+            }
+        } else if let Some(rest) = content.strip_prefix("**Needs:**") {
+            for token in rest.split(',').map(str::trim) {
+                let clean = token.trim_matches('`').trim();
+                if !clean.is_empty()
+                    && !clean.eq_ignore_ascii_case("none")
+                    && !clean.eq_ignore_ascii_case("_no response_")
+                {
+                    out.analysis.needs.push(clean.into());
+                }
+            }
+        }
+    }
+    recognized
+}
+
 fn native_scope(section: &Section, out: &mut ParsedGitHubIssue) {
     let mut key = section.name.clone();
     for line in &section.lines {
@@ -510,12 +602,10 @@ fn native_scope(section: &Section, out: &mut ParsedGitHubIssue) {
             .strip_prefix("- ")
             .or_else(|| value.strip_prefix("* "))
             .unwrap_or(value);
-        if let Some((label, rest)) = value.split_once(':') {
-            let normalized = label.trim_matches('*').trim().to_ascii_lowercase();
-            if matches!(normalized.as_str(), "where" | "creates" | "out of scope") {
-                key = normalized;
-                value = rest.trim_start_matches('*').trim();
-            }
+        if let Some((label, rest)) = split_scope_label(value) {
+            let normalized = label.trim().trim_matches('*').trim().to_ascii_lowercase();
+            key = normalized;
+            value = rest.trim().trim_start_matches('*').trim();
         }
         if value.is_empty() || value == "_No response_" {
             continue;
@@ -623,6 +713,7 @@ pub fn parse_issue_body(body: &str, labels: &[String]) -> ParsedGitHubIssue {
     } else if let Some(what) = what {
         if let Some(first) = scan.sections.first()
             && first.start > 0
+            && !parse_rv1_callout(&body[..first.start], &mut out)
         {
             out.analysis.unknown_ranges.push((0, first.start));
         }
