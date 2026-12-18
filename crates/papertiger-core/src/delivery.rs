@@ -56,6 +56,7 @@ pub enum OutboxPayload {
         repo: RepoRef,
         title: String,
         body: String,
+        labels: Vec<String>,
     },
     LinkSubIssue {
         parent: IssueKey,
@@ -96,8 +97,17 @@ impl OutboxPayload {
         }
         let root = format!("repos/{}/issues", repo.full_name);
         let (path, body) = match self {
-            Self::CreateIssue { title, body, .. } => {
-                (root, serde_json::json!({"title":title,"body":body}))
+            Self::CreateIssue {
+                title,
+                body,
+                labels,
+                ..
+            } => {
+                let mut payload = serde_json::json!({"title": title, "body": body});
+                if !labels.is_empty() {
+                    payload["labels"] = serde_json::json!(labels);
+                }
+                (root, payload)
             }
             Self::LinkSubIssue { parent, child } => (
                 format!("{root}/{}/sub_issues", parent.number),

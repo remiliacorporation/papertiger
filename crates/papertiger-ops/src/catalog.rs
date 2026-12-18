@@ -284,7 +284,7 @@ pub const VERBS: &[VerbSpec] = &[
         aliases: &[],
         group: "multiplayer",
         summary: "GET destination and preview exact publication; confirm queues locally only",
-        usage: "papertiger share <id> [--repo <owner/repo>] [--dry-run | --confirm PLAN_SHA256]",
+        usage: "papertiger share <id> [--repo <owner/repo>] [--issue-format plain|redtape] [--dry-run | --confirm PLAN_SHA256]",
         read_only: false,
         example: "papertiger share <id> --dry-run",
     },

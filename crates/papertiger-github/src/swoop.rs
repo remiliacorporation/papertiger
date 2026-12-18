@@ -633,10 +633,46 @@ pub fn swoop(gh: &dyn GitHubTransport, req: &SwoopRequest) -> PtResult<SwoopRepo
         } else {
             "open"
         };
-        let receipt = "unknown".to_string();
-        if p.merged_at.is_some() {
-            local.push("no trusted exact pushed-SHA receipt".into());
-        }
+        let receipt = if p.merged_at.is_some() {
+            let mut saw_comments = false;
+            let mut saw_passed = false;
+            let mut saw_failed = false;
+            let expected_sha = detail.merge_oid.as_deref().unwrap_or(&p.head.sha);
+            for locator in linked.keys() {
+                if let Some((_, num_str)) = locator.rsplit_once('#')
+                    && let Ok(issue_num) = num_str.parse::<i64>()
+                    && let Ok(comments) = gh.issue_comments(repo, issue_num)
+                {
+                    if !comments.is_empty() {
+                        saw_comments = true;
+                    }
+                    if let Some(rec) =
+                        papertiger_core::fold_redtape_receipt(issue_num, &comments, &[])
+                    {
+                        if rec.passed && (rec.sha == expected_sha || rec.sha == p.head.sha) {
+                            saw_passed = true;
+                        } else if !rec.passed {
+                            saw_failed = true;
+                        }
+                    }
+                }
+            }
+            if saw_failed {
+                local.push("merged task receipt failed".into());
+                "failed".to_string()
+            } else if saw_passed {
+                "passed".to_string()
+            } else {
+                local.push("no trusted exact pushed-SHA receipt".into());
+                if saw_comments {
+                    "pending".to_string()
+                } else {
+                    "unknown".to_string()
+                }
+            }
+        } else {
+            "unknown".to_string()
+        };
         members.push(Member {
             detail,
             owners,

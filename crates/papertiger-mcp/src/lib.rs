@@ -661,6 +661,7 @@ fn sync_command(args: &Value) -> PtResult<Command> {
                     .as_deref()
                     .map(papertiger_core::validate_sha256)
                     .transpose()?,
+                issue_format: papertiger_core::IssueFormat::Plain,
             })
         }
         Action::Public

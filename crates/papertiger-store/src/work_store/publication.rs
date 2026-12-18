@@ -1,8 +1,9 @@
 //! The public projection and its authorization live entirely inside the authority transaction.
 use super::*;
 use papertiger_core::{
-    AcceptanceCriterion, Destination, PlannedOp, PublicDraft, PublicEdit, RepoSlug, ShareReport,
-    VerificationSpec, render_github_markdown, require_leak_free,
+    AcceptanceCriterion, Destination, IssueFormat, PlannedOp, PublicDraft, PublicEdit, RepoSlug,
+    ShareReport, VerificationSpec, render_github_markdown, render_redtape_rv1_markdown,
+    require_leak_free,
 };
 use std::collections::{BTreeMap, VecDeque};
 
@@ -258,10 +259,16 @@ pub(super) struct Slot {
     pub parent: Option<String>,
     pub needs: Vec<String>,
 }
+fn is_plain_format(f: &IssueFormat) -> bool {
+    *f == IssueFormat::Plain
+}
+
 #[derive(Serialize, Deserialize, Debug)]
 pub(super) struct Plan {
     pub version: u8,
     pub dest: Destination,
+    #[serde(default, skip_serializing_if = "is_plain_format")]
+    pub format: IssueFormat,
     pub slots: Vec<Slot>,
     pub actions: Vec<PlannedOp>,
     pub excluded: usize,
@@ -285,12 +292,18 @@ fn list(db: &Connection, sql: &str, id: i64) -> PtResult<Vec<i64>> {
         .collect::<rusqlite::Result<_>>()
         .map_err(map_sql_err)
 }
-pub(super) fn compile_plan(db: &Connection, root: i64, dest: &Destination) -> PtResult<Plan> {
+pub(super) fn compile_plan_with_format(
+    db: &Connection,
+    root: i64,
+    dest: &Destination,
+    format: IssueFormat,
+) -> PtResult<Plan> {
     let repo = &dest.repo.full_name;
     if dest.repo.id<=0 || !matches!(dest.visibility.as_str(),"public"|"internal"|"private") || db.query_row("SELECT EXISTS(SELECT 1 FROM work_bindings WHERE (repository=?1 AND repository_id!=?2) OR (repository_id=?2 AND repository!=?1)) OR EXISTS(SELECT 1 FROM meta WHERE key='sync_restore_required')",params![repo,dest.repo.id],|r|r.get::<_,bool>(0)).map_err(map_sql_err)? {return Err(PtError::conflict("review destination identity or recover restored authority first"));}
     let mut p = Plan {
         version: 1,
         dest: dest.clone(),
+        format,
         slots: vec![],
         actions: vec![],
         excluded: 0,
@@ -317,25 +330,34 @@ pub(super) fn compile_plan(db: &Connection, root: i64, dest: &Destination) -> Pt
         )?);
         let binding = single_binding(db, "work_uid=?1 AND repository=?2", [&uid, repo])?
             .filter(|b| b.identity_state != papertiger_core::IdentityState::Pending);
+        let (rendered_body, create_labels) = match format {
+            IssueFormat::Plain => (draft.body, Vec::new()),
+            IssueFormat::Redtape => {
+                let rv1 = render_redtape_rv1_markdown(&draft.contract)?;
+                guard_bytes(db, &rv1)?;
+                (rv1, vec!["task".to_string()])
+            }
+        };
         let action = if let Some(b) = &binding {
             let url = b
                 .remote_url
                 .clone()
                 .ok_or_else(|| PtError::conflict("unverified endpoint"))?;
             guard_bytes(db, &url)?;
-            let manual_change=db.query_row("SELECT raw_title IS NOT ?1 OR raw_body IS NOT ?2 FROM work_observations WHERE binding_id=?3",params![draft.title,draft.body,b.binding_id],|r|r.get(0)).map_err(map_sql_err)?;
+            let manual_change=db.query_row("SELECT raw_title IS NOT ?1 OR raw_body IS NOT ?2 FROM work_observations WHERE binding_id=?3",params![draft.title,rendered_body,b.binding_id],|r|r.get(0)).map_err(map_sql_err)?;
             PlannedOp::Existing {
                 slot,
                 url,
                 manual_change,
                 title: draft.title,
-                body: draft.body,
+                body: rendered_body,
             }
         } else {
             PlannedOp::CreateIssue {
                 slot,
                 title: draft.title,
-                body: draft.body,
+                body: rendered_body,
+                labels: create_labels,
             }
         };
         let structural = db
@@ -415,8 +437,16 @@ pub(super) fn compile_plan(db: &Connection, root: i64, dest: &Destination) -> Pt
 }
 impl Store {
     pub fn preview_publication(&self, root: i64, dest: &Destination) -> PtResult<ShareReport> {
+        self.preview_publication_with_format(root, dest, IssueFormat::Plain)
+    }
+    pub fn preview_publication_with_format(
+        &self,
+        root: i64,
+        dest: &Destination,
+        format: IssueFormat,
+    ) -> PtResult<ShareReport> {
         let db = self.conn.unchecked_transaction().map_err(map_sql_err)?;
-        let p = compile_plan(&db, root, dest)?;
+        let p = compile_plan_with_format(&db, root, dest, format)?;
         let hash = sha256_hex(&serde_json::to_vec(&p)?);
         Ok(p.report(hash, false))
     }
@@ -427,6 +457,16 @@ impl Store {
         dest: &Destination,
         expected: &str,
     ) -> PtResult<ShareReport> {
+        self.enqueue_publication_with_format(s, root, dest, expected, IssueFormat::Plain)
+    }
+    pub fn enqueue_publication_with_format(
+        &mut self,
+        s: &SessionInfo,
+        root: i64,
+        dest: &Destination,
+        expected: &str,
+        format: IssueFormat,
+    ) -> PtResult<ShareReport> {
         self.ensure_work_writable()?;
         let db = self
             .conn
@@ -434,7 +474,7 @@ impl Store {
             .map_err(map_sql_err)?;
         let now = now_rfc3339();
         upsert_session(&db, s, &now)?;
-        let p = compile_plan(&db, root, dest)?;
+        let p = compile_plan_with_format(&db, root, dest, format)?;
         let json = serde_json::to_string(&p)?;
         let hash = sha256_hex(json.as_bytes());
         if expected != hash {

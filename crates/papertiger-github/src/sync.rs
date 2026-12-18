@@ -96,7 +96,10 @@ pub fn sync_repository(
         if b.base_revision.is_none() {
             holds.push("unconfirmed_base".into());
         }
-        if !obs.structured_complete {
+        if !obs.structured_complete
+            && !(b.body_mode == papertiger_core::BodyMode::Observe
+                && matches!(obs.dialect.as_str(), "redtape_hand" | "redtape_form"))
+        {
             holds.push("raw_drift".into());
         }
         for n in graph.nodes.values() {

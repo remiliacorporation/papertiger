@@ -85,11 +85,15 @@ fn verify_issue(
             Some(NativeInstructions {
                 body_sha256: o.body_digest.clone(),
                 claim: format!(
-                    "Claim {}#{} before editing.",
-                    key.repository.full_name, key.number
+                    "Claim #{n} on {repo} before editing (`bun stack/sweatshop/src/bt-entry.ts task claim {n} --github` or post a btl-claim v1 claim comment for task {n}).",
+                    n = key.number,
+                    repo = key.repository.full_name,
                 ),
-                pin: "Pin failing Done-check before editing.".into(),
-                task_trailer: format!("Task: {}#{}", key.repository.full_name, key.number),
+                pin: format!(
+                    "Pin failing Done-check on base before editing (`bun stack/sweatshop/src/bt-entry.ts task pin {} --github`).",
+                    key.number,
+                ),
+                task_trailer: format!("Task: #{}", key.number),
                 pin_trailer: "Pin: <comment-id>".into(),
                 check: check.command,
                 expected_exit: check.exit.unwrap_or(0),
