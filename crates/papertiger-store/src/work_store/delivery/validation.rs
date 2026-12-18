@@ -74,10 +74,16 @@ pub(super) fn payload(p: &Plan, op: &SendCandidate) -> PtResult<OutboxPayload> {
         .get(op.status.ordinal as usize)
         .ok_or_else(stale)?
     {
-        PlannedOp::CreateIssue { title, body, .. } => Ok(OutboxPayload::CreateIssue {
+        PlannedOp::CreateIssue {
+            title,
+            body,
+            labels,
+            ..
+        } => Ok(OutboxPayload::CreateIssue {
             repo: p.dest.repo.clone(),
             title: title.clone(),
             body: body.clone(),
+            labels: labels.clone(),
         }),
         PlannedOp::LinkSubIssue { .. } => Ok(OutboxPayload::LinkSubIssue {
             parent: issue(&op.source)?,
@@ -172,7 +178,7 @@ pub(super) fn review(
             return Err(stale());
         }
     }
-    let mut live = publication::compile_plan(db, p.slots[0].seq, dest)?;
+    let mut live = publication::compile_plan_with_format(db, p.slots[0].seq, dest, p.format)?;
     if live.slots.len() != p.slots.len() || live.actions.len() != p.actions.len() {
         return Err(stale());
     }
@@ -196,6 +202,11 @@ pub(super) fn review(
                     slot: *slot,
                     title: title.clone(),
                     body: body.clone(),
+                    labels: if p.format == papertiger_core::IssueFormat::Redtape {
+                        vec!["task".to_string()]
+                    } else {
+                        Vec::new()
+                    },
                 };
             }
             // Observing an approved edge advances the confirmed graph base. Compare

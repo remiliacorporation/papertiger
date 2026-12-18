@@ -370,7 +370,11 @@ pub fn render_public_brief(c: &WorkContract, context: &BriefContext) -> PtResult
         out.push_str(&meta.join(" "));
         out.push(' ');
     }
-    out.push_str("Return the first tested slice: base and head SHAs, changed paths, commands, results, proof and gaps. Use Refs, never auto-close. ");
+    if i.native.is_some() || i.policy == Some(WorkerPolicy::Redtape) {
+        out.push_str("Return the first tested slice: base and head SHAs, changed paths, commands, results, proof and gaps. Include the Task: and Pin: trailers in the first claiming commit; never use auto-closing keywords. ");
+    } else {
+        out.push_str("Return the first tested slice: base and head SHAs, changed paths, commands, results, proof and gaps. Use Refs, never auto-close. ");
+    }
     out.push_str(if allow_draft {
         "Open or update one draft only; inspect the head first if creation is uncertain."
     } else {

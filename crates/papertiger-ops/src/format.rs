@@ -620,8 +620,21 @@ fn render_agent(outcome: &Outcome) -> String {
             );
             for a in &p.actions {
                 match a {
-                    CreateIssue { slot, title, body } => {
-                        let _ = writeln!(out, "create {slot}: {title}\n{body}");
+                    CreateIssue {
+                        slot,
+                        title,
+                        body,
+                        labels,
+                    } => {
+                        if labels.is_empty() {
+                            let _ = writeln!(out, "create {slot}: {title}\n{body}");
+                        } else {
+                            let _ = writeln!(
+                                out,
+                                "create {slot} [{}]: {title}\n{body}",
+                                labels.join(",")
+                            );
+                        }
                     }
                     Existing {
                         slot,

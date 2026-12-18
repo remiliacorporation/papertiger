@@ -5,6 +5,7 @@ pub mod error;
 mod issue_body;
 pub mod model;
 pub mod privacy;
+pub mod redtape_fold;
 pub mod remote;
 pub use remote::*;
 pub mod time;
@@ -16,9 +17,16 @@ mod tests;
 
 pub use digest::{Sha256, chain_commitment, hash_file_sha256, sha256_hex, validate_sha256};
 pub use error::{ErrorCode, PtError, PtResult};
-pub use issue_body::{BodyAnalysis, BodyDialect, DoneCheck, parse_issue_body};
+pub use issue_body::{
+    BodyAnalysis, BodyDialect, DoneCheck, IssueFormat, parse_issue_body,
+    render_redtape_rv1_markdown,
+};
 pub use model::*;
 pub use privacy::{Leak, LeakClass, find_leak, require_leak_free};
+pub use redtape_fold::{
+    ClaimFold, ClaimHolder, ClaimProgress, IssueCommentRecord, RedtapePin, RedtapeReceipt,
+    fold_redtape_claims, fold_redtape_pin, fold_redtape_receipt, trusted_commenter,
+};
 pub use time::{
     ParsedTimestamp, build_uuid_v7, format_rfc3339_utc_millis, new_uuid_v7, now_rfc3339,
     now_unix_millis, parse_rfc3339, validate_uuid_v7,

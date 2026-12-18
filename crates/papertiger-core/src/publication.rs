@@ -40,6 +40,8 @@ pub enum PlannedOp {
         slot: usize,
         title: String,
         body: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        labels: Vec<String>,
     },
     Existing {
         slot: usize,

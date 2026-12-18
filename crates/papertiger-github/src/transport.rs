@@ -1,7 +1,7 @@
 //! GitHub.com REST reads and single-use admitted additive writes. No shell or prompts.
 use papertiger_core::{
-    Coverage, IssueEdge, IssueKey, IssueState, PtError, PtResult, RepoRef, RepoSlug, parse_rfc3339,
-    work::ObservedPr,
+    Coverage, IssueCommentRecord, IssueEdge, IssueKey, IssueState, PtError, PtResult, RepoRef,
+    RepoSlug, parse_rfc3339, work::ObservedPr,
 };
 use papertiger_store::work_store::delivery::AuthorizedPost;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -41,6 +41,9 @@ pub trait GitHubTransport {
     fn repository(&self, repo: &str) -> PtResult<RepoInfo>;
     fn list_issues(&self, repo: &str, state: &str) -> PtResult<Vec<IssueKey>>;
     fn fetch_issue(&self, repo: &str, number: i64) -> PtResult<RemoteIssueSnapshot>;
+    fn issue_comments(&self, _repo: &str, _number: i64) -> PtResult<Vec<IssueCommentRecord>> {
+        Ok(Vec::new())
+    }
 }
 pub trait GhRunner {
     fn run(&self, args: &[&str], stdin: Option<&[u8]>) -> PtResult<Vec<u8>>;
@@ -489,5 +492,30 @@ impl<R: GhRunner> GitHubTransport for GhCliTransport<R> {
             blocked_by: optional(&blocked, self.edges(&blocked, blockers)),
             linked_prs: self.timeline(&format!("{path}/timeline")),
         })
+    }
+    fn issue_comments(&self, repo: &str, number: i64) -> PtResult<Vec<IssueCommentRecord>> {
+        if number <= 0 {
+            return Err(PtError::invalid("positive issue number required"));
+        }
+        let mut out = Vec::new();
+        for v in self.rows(&format!("repos/{repo}/issues/{number}/comments"))? {
+            let id = positive(&v, "id")?;
+            let author = v["user"]["login"].as_str().unwrap_or("").to_owned();
+            let author_type = v["user"]["type"].as_str().map(str::to_owned);
+            let association = v["author_association"].as_str().unwrap_or("").to_owned();
+            let created_at = timestamp(&v, "created_at")?;
+            let updated_at = timestamp(&v, "updated_at")?;
+            let body = v["body"].as_str().unwrap_or("").to_owned();
+            out.push(IssueCommentRecord {
+                id,
+                author,
+                author_type,
+                association,
+                created_at,
+                updated_at,
+                body,
+            });
+        }
+        Ok(out)
     }
 }

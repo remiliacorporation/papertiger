@@ -1467,7 +1467,9 @@ fn brief_verifies_selected_branch_and_refuses_stale_or_private_work() {
     // Auto-detected Redtape policy derives native instructions straight from verified live issue!
     let auto_redtape = crate::verified_brief(&st, &s, &gh, repo, &minimal).unwrap();
     assert!(
-        auto_redtape.markdown.contains("Task: org/demo#1")
+        auto_redtape.markdown.contains("Task: #1")
+            && !auto_redtape.markdown.contains("Task: org/demo#1")
+            && !auto_redtape.markdown.contains("Use Refs")
             && auto_redtape.markdown.contains("expect exit 0")
             && auto_redtape.markdown.contains("git diff --check")
     );

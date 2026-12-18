@@ -102,6 +102,76 @@ fn render_plain_fields(
     out
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IssueFormat {
+    #[default]
+    Plain,
+    Redtape,
+}
+
+impl IssueFormat {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Plain => "plain",
+            Self::Redtape => "redtape",
+        }
+    }
+
+    pub fn parse(raw: &str) -> PtResult<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "plain" => Ok(Self::Plain),
+            "redtape" | "rv1" => Ok(Self::Redtape),
+            _ => Err(PtError::invalid(
+                "issue format must be 'plain' or 'redtape'",
+            )),
+        }
+    }
+}
+
+pub fn render_redtape_rv1_markdown(contract: &WorkContract) -> PtResult<String> {
+    contract.validate_public()?;
+    if contract.verification.is_empty() {
+        return Err(PtError::invalid(
+            "redtape issue format requires at least one runnable verification command for Done-check",
+        ));
+    }
+    let command = contract.verification[0].check.trim();
+    if command.is_empty() || command.contains("```") {
+        return Err(PtError::invalid(
+            "redtape Done-check command must be non-empty and must not contain triple backticks",
+        ));
+    }
+    let mut out = format!("### What\n\n{}\n", contract.outcome);
+    if !contract.scope.is_empty() {
+        out.push_str("\n### Scope\n\n");
+        out.push_str(&format!("- Where: {}\n", contract.scope.join(", ")));
+    }
+    if !contract.acceptance.is_empty() {
+        out.push_str("\n### Acceptance\n\n");
+        for item in &contract.acceptance {
+            out.push_str(&format!("- {}\n", item.text));
+        }
+    }
+    out.push_str("\n### Done-check\n\n```sh\n");
+    out.push_str(command);
+    out.push_str("\n```\n\nExit 0.\n");
+    require_leak_free("redtape issue body", &out)?;
+    let parsed = parse_issue_body(&out, &["task".to_string()]);
+    if parsed.analysis.dialect != BodyDialect::RedtapeForm
+        || parsed
+            .analysis
+            .done_check
+            .as_ref()
+            .is_none_or(|d| d.command != command || d.exit != Some(0) || !d.fenced)
+    {
+        return Err(PtError::invalid(
+            "public fields do not round-trip as valid Redtape RV1 Markdown",
+        ));
+    }
+    Ok(out)
+}
+
 pub fn render_github_markdown(contract: &WorkContract) -> PtResult<String> {
     contract.validate_public()?;
     let body = render_plain_fields(
@@ -485,7 +555,16 @@ fn native(body: &str, sections: &[Section], level: usize, out: &mut ParsedGitHub
                     .iter()
                     .filter(|l| l.kind == Kind::Text)
                     .map(|l| l.text.trim())
-                    .filter(|s| !s.is_empty())
+                    .filter(|s| {
+                        let bare = s
+                            .strip_prefix("- ")
+                            .or_else(|| s.strip_prefix("* "))
+                            .unwrap_or(s)
+                            .trim();
+                        !bare.is_empty()
+                            && !bare.eq_ignore_ascii_case("none")
+                            && !bare.eq_ignore_ascii_case("_no response_")
+                    })
                     .map(str::to_owned),
             ),
             "spec" => out.analysis.spec = Some(raw.trim().into()),

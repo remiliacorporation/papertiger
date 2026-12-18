@@ -279,6 +279,106 @@ fn redtape_hand_and_form_preserve_gherkin_scope_exit_and_comments() {
         assert!(parsed.analysis.done_check.is_none());
         assert_eq!(parsed.analysis.dialect, BodyDialect::Ambiguous);
     }
+    let none_needs =
+        "## What\nFix parser\n## Needs\n\nnone\n\n## Done-check\n```sh\ncargo test\n```\nExit 0.\n";
+    let parsed_none = parse_github_markdown(none_needs);
+    assert!(parsed_none.analysis.needs.is_empty());
+}
+
+#[test]
+fn redtape_rv1_renderer_and_comment_folds_are_lossless_and_deterministic() {
+    let contract = WorkContract {
+        schema: crate::work::WORK_CONTRACT_SCHEMA.into(),
+        uid: "01900000-0000-7000-8000-000000000001".into(),
+        title: "Harden Redtape pin parser".into(),
+        kind: TaskKind::Feature,
+        outcome: "Reject edited pins before batch composition.".into(),
+        acceptance: vec![AcceptanceCriterion {
+            text: "An edited pin fails validation.".into(),
+            checked: false,
+        }],
+        scope: vec!["stack/redtape/scripts/issue-pin.mjs".into()],
+        verification: vec![VerificationSpec {
+            check: "bun test stack/redtape/scripts/issue-pin.test.mjs".into(),
+        }],
+        proof: vec![],
+        parent_uid: None,
+        needs_uids: vec![],
+    };
+    let md = render_redtape_rv1_markdown(&contract).unwrap();
+    assert!(md.contains("### What\n\nReject edited pins"));
+    assert!(md.contains("### Scope\n\n- Where: stack/redtape/scripts/issue-pin.mjs"));
+    assert!(md.contains("### Done-check\n\n```sh\nbun test stack/redtape/scripts/issue-pin.test.mjs\n```\n\nExit 0.\n"));
+
+    let digest = "a".repeat(64);
+    let base = "b".repeat(40);
+    let comments = vec![
+        IssueCommentRecord {
+            id: 20,
+            author: "alice".into(),
+            author_type: Some("User".into()),
+            association: "MEMBER".into(),
+            created_at: "2026-12-18T10:01:00Z".into(),
+            updated_at: "2026-12-18T10:01:00Z".into(),
+            body: format!(
+                "Pinned.\n\n<!-- btl-pin v1 {{\"task\":\"sdk#issue-42\",\"claim\":10,\"claimer\":\"alice/box\",\"digest\":\"{digest}\",\"base\":\"{base}\",\"replaces\":null}} -->"
+            ),
+        },
+        IssueCommentRecord {
+            id: 10,
+            author: "alice".into(),
+            author_type: Some("User".into()),
+            association: "MEMBER".into(),
+            created_at: "2026-12-18T10:00:00Z".into(),
+            updated_at: "2026-12-18T10:00:00Z".into(),
+            body: "Claiming.\n\n<!-- btl-claim v1 {\"op\":\"claim\",\"task\":\"42\",\"claimer\":\"alice/box\"} -->".into(),
+        },
+        IssueCommentRecord {
+            id: 15,
+            author: "mallory".into(),
+            author_type: Some("User".into()),
+            association: "MEMBER".into(),
+            created_at: "2026-12-18T10:00:30Z".into(),
+            updated_at: "2026-12-18T10:00:30Z".into(),
+            body: "Spoof release.\n\n<!-- btl-claim v1 {\"op\":\"release\",\"task\":\"42\",\"claimer\":\"alice/box\",\"of\":10} -->".into(),
+        },
+        IssueCommentRecord {
+            id: 30,
+            author: "github-actions[bot]".into(),
+            author_type: Some("Bot".into()),
+            association: "NONE".into(),
+            created_at: "2026-12-18T11:00:00Z".into(),
+            updated_at: "2026-12-18T11:00:00Z".into(),
+            body: format!(
+                "Closed by its CI receipt:\n\n```json\n{{\"issue\":42,\"sha\":\"{base}\",\"digest\":\"{digest}\",\"passed\":true}}\n```"
+            ),
+        },
+    ];
+    let fold = fold_redtape_claims(42, &comments, &[]);
+    let holder = fold
+        .holder
+        .expect("mallory spoof release must not drop alice claim");
+    assert_eq!(holder.comment_id, 10);
+    assert_eq!(holder.author, "alice");
+    let pin =
+        fold_redtape_pin("sdk#issue-42", &digest, &holder, &comments, &[]).expect("valid pin");
+    assert_eq!(pin.comment_id, 20);
+    let receipt = fold_redtape_receipt(42, &comments, &[]).expect("valid bot receipt");
+    assert!(receipt.passed);
+    assert_eq!(receipt.sha, base);
+
+    let payload = OutboxPayload::CreateIssue {
+        repo: RepoRef {
+            id: 1,
+            full_name: "org/repo".into(),
+        },
+        title: "Title".into(),
+        body: md,
+        labels: vec!["task".into()],
+    };
+    let (_, bytes) = payload.request().unwrap();
+    let val: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(val["labels"], serde_json::json!(["task"]));
 }
 
 #[test]

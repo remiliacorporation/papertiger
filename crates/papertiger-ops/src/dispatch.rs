@@ -252,6 +252,7 @@ pub enum Command {
         seq: i64,
         repo: Option<String>,
         confirm: Option<String>,
+        issue_format: papertiger_core::IssueFormat,
     },
     Intake(Box<IntakeRequest>),
     Swoop(Box<crate::SwoopRequest>),
@@ -444,7 +445,12 @@ pub fn execute_github(
                 &req,
             )?))
         }
-        Command::Share { seq, repo, confirm } => {
+        Command::Share {
+            seq,
+            repo,
+            confirm,
+            issue_format,
+        } => {
             let slug = resolve_github_repo(&ctx.cwd, repo.as_deref())?;
             if let Some(hash) = &confirm {
                 papertiger_core::validate_sha256(hash)?;
@@ -461,14 +467,15 @@ pub fn execute_github(
                 visibility: info.visibility,
             };
             Ok(Outcome::Share(if let Some(hash) = confirm {
-                Store::open_read_write(path)?.enqueue_publication(
+                Store::open_read_write(path)?.enqueue_publication_with_format(
                     &ctx.session,
                     seq,
                     &dest,
                     &hash,
+                    issue_format,
                 )?
             } else {
-                store.preview_publication(seq, &dest)?
+                store.preview_publication_with_format(seq, &dest, issue_format)?
             }))
         }
         Command::Swoop(req) => Ok(Outcome::Swoop(Box::new(papertiger_github::swoop(

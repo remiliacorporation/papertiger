@@ -1566,10 +1566,16 @@ fn parse_share(cur: &mut Cursor<'_>) -> PtResult<CliAction> {
     let mut repo = None;
     let mut confirm = None;
     let mut dry = false;
+    let mut issue_format = None;
     while let Some(tok) = cur.next() {
         let (f, v) = split_flag(tok);
         match f {
             "--repo" if repo.is_none() => repo = Some(required_value(f, v, cur)?.into()),
+            "--issue-format" if issue_format.is_none() => {
+                issue_format = Some(papertiger_core::IssueFormat::parse(required_value(
+                    f, v, cur,
+                )?)?)
+            }
             "--confirm" if !dry && confirm.is_none() => {
                 confirm = Some(papertiger_core::validate_sha256(required_value(
                     f, v, cur,
@@ -1584,6 +1590,7 @@ fn parse_share(cur: &mut Cursor<'_>) -> PtResult<CliAction> {
         seq: seq.ok_or_else(|| PtError::invalid("share requires a task"))?,
         repo,
         confirm,
+        issue_format: issue_format.unwrap_or_default(),
     }))
 }
 
