@@ -593,7 +593,20 @@ impl Store {
         if (!all.is_empty() || policy == WorkerPolicy::Redtape) && binding.is_none() {
             return Err(brief_gap());
         }
-        let native = if policy == WorkerPolicy::Redtape {
+        let is_redtape_dialect = binding
+            .as_ref()
+            .and_then(|b| {
+                db.query_row(
+                    "SELECT dialect FROM work_observations WHERE binding_id=?1",
+                    [b.binding_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .ok()
+                .flatten()
+            })
+            .is_some_and(|d| matches!(d.as_str(), "redtape_hand" | "redtape_form"));
+        let native = if policy == WorkerPolicy::Redtape || is_redtape_dialect {
             binding.as_ref().map(|b| b.binding_id)
         } else {
             None

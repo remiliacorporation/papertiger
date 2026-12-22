@@ -52,6 +52,10 @@ pub struct BodyAnalysis {
     pub acceptance_blocks: Vec<String>,
     pub needs: Vec<String>,
     pub spec: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settlement: Option<String>,
     pub attribution: Option<String>,
     pub done_check: Option<DoneCheck>,
     pub warnings: Vec<String>,
@@ -489,12 +493,8 @@ fn done_check(section: &Section) -> Option<DoneCheck> {
     for line in &section.lines {
         match line.kind {
             Kind::Open => {
-                if fenced
-                    || !matches!(
-                        line.text.as_str(),
-                        "" | "sh" | "bash" | "shell" | "zsh" | "console"
-                    )
-                {
+                let lang = line.text.split_whitespace().next().unwrap_or("");
+                if fenced || !matches!(lang, "" | "sh" | "bash" | "shell" | "zsh" | "console") {
                     return None;
                 }
                 fenced = true;
@@ -544,6 +544,41 @@ fn done_check(section: &Section) -> Option<DoneCheck> {
     })
 }
 
+/// Compute the canonical lowercase hex SHA-256 digest of a `Done-check` command body.
+///
+/// Exact normalization rule (aligned with `remilia-sdk`'s `doneCheckDigest()`):
+/// 1. Normalize line endings: replace CRLF (`\r\n`) and standalone CR (`\r`) with LF (`\n`).
+/// 2. Trim leading and trailing whitespace (`.trim()`).
+/// 3. Hash the resulting UTF-8 bytes with SHA-256 and return 64 lowercase hexadecimal digits.
+pub fn done_check_command_digest(command: &str) -> String {
+    let normalized = command.replace("\r\n", "\n").replace('\r', "\n");
+    crate::sha256_hex(normalized.trim().as_bytes())
+}
+
+/// Extract the `## Done-check` or `### Done-check` command body from a GitHub issue body
+/// and return its canonical lowercase hex SHA-256 digest.
+///
+/// Normalization rule (aligned with `remilia-sdk`'s `doneCheckDigest()`):
+/// - Strips HTML comments outside code fences and locates the unique `## Done-check` or
+///   `### Done-check` heading (returns `None` if absent, duplicated, unclosed, or ambiguous).
+/// - Extracts the fenced command body (ignoring trailing `Exit N` / matcher lines outside the
+///   fence), or the unfenced command body when no fence is used.
+/// - Normalizes CRLF (`\r\n`) / CR (`\r`) to LF (`\n`), trims leading and trailing whitespace,
+///   and returns the 64-character lowercase hex SHA-256 of the UTF-8 bytes.
+pub fn done_check_digest(body: &str) -> Option<String> {
+    let scanned = scan(body);
+    if scanned.unclosed {
+        return None;
+    }
+    let mut done_sections = scanned.sections.iter().filter(|s| s.name == "done-check");
+    let section = done_sections.next()?;
+    if done_sections.next().is_some() {
+        return None;
+    }
+    let check = done_check(section)?;
+    Some(done_check_command_digest(&check.command))
+}
+
 fn split_scope_label(value: &str) -> Option<(&str, &str)> {
     for sep in [':', '\u{2014}'] {
         if let Some((label, rest)) = value.split_once(sep) {
@@ -554,6 +589,28 @@ fn split_scope_label(value: &str) -> Option<(&str, &str)> {
         }
     }
     None
+}
+
+fn split_rv1_callout_field(segment: &str) -> Option<(String, &str)> {
+    let trimmed = segment.trim();
+    let rest = trimmed.strip_prefix("**")?;
+    if let Some((key, after)) = rest.split_once(":**") {
+        return Some((key.trim().to_ascii_lowercase(), after.trim()));
+    }
+    let (key, after) = rest.split_once("**:")?;
+    Some((key.trim().to_ascii_lowercase(), after.trim()))
+}
+
+fn clean_rv1_scalar(raw: &str) -> Option<String> {
+    let val = raw.trim().trim_matches('`').trim();
+    if val.is_empty()
+        || val.eq_ignore_ascii_case("none")
+        || val.eq_ignore_ascii_case("_no response_")
+    {
+        None
+    } else {
+        Some(val.into())
+    }
 }
 
 fn parse_rv1_callout(prefix: &str, out: &mut ParsedGitHubIssue) -> bool {
@@ -571,20 +628,34 @@ fn parse_rv1_callout(prefix: &str, out: &mut ParsedGitHubIssue) -> bool {
             return false;
         }
         recognized = true;
-        if let Some(rest) = content.strip_prefix("**Spec:**") {
-            let val = rest.trim().trim_matches('`').trim();
-            if !val.is_empty() && !val.eq_ignore_ascii_case("none") {
-                out.analysis.spec = Some(val.into());
-            }
-        } else if let Some(rest) = content.strip_prefix("**Needs:**") {
-            for token in rest.split(',').map(str::trim) {
-                let clean = token.trim_matches('`').trim();
-                if !clean.is_empty()
-                    && !clean.eq_ignore_ascii_case("none")
-                    && !clean.eq_ignore_ascii_case("_no response_")
-                {
-                    out.analysis.needs.push(clean.into());
+        for segment in content.split(['\u{00b7}', '|']) {
+            let Some((key, rest)) = split_rv1_callout_field(segment) else {
+                continue;
+            };
+            match key.as_str() {
+                "spec" => {
+                    if let Some(val) = clean_rv1_scalar(rest) {
+                        out.analysis.spec = Some(val);
+                    }
                 }
+                "priority" => {
+                    if let Some(val) = clean_rv1_scalar(rest) {
+                        out.analysis.priority = Some(val);
+                    }
+                }
+                "settlement" => {
+                    if let Some(val) = clean_rv1_scalar(rest) {
+                        out.analysis.settlement = Some(val);
+                    }
+                }
+                "needs" => {
+                    for token in rest.split(',').map(str::trim) {
+                        if let Some(clean) = clean_rv1_scalar(token) {
+                            out.analysis.needs.push(clean);
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }

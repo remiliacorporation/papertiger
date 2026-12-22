@@ -457,3 +457,182 @@ fn privacy_covers_unc_temp_drives_home_mount_uuid_and_session_forms() {
         assert!(privacy::validate_scope(bad).is_err());
     }
 }
+
+#[test]
+fn done_check_digest_normalizes_crlf_whitespace_and_preserves_rv1_callouts() {
+    let lf = "> **Task:** `align-digest`\n> **Spec:** `spec/redtape.yaml`\n> **Priority:** `prio:p1`\n> **Model:** `t2` · **Settlement:** `agent` · **Size:** `S`\n> **Needs:** none\n\n## What\n\nAlign digest computation.\n\n## Done-check\n\n```sh\n  cargo test --workspace\n  git diff --check  \n```\n\nExit 0.\n";
+    let crlf_h3 = "### What\r\n\r\nAlign digest computation.\r\n\r\n### Done-check\r\n\r\n```bash\r\n\r\n  cargo test --workspace\r\n  git diff --check  \r\n\r\n```\r\n\r\nExit 2, matching `ok`.\r\n";
+
+    let expected = sha256_hex(b"cargo test --workspace\n  git diff --check");
+    assert_eq!(done_check_digest(lf).as_deref(), Some(expected.as_str()));
+    assert_eq!(
+        done_check_digest(crlf_h3).as_deref(),
+        Some(expected.as_str())
+    );
+    assert_eq!(
+        done_check_command_digest(" \r\n cargo test --workspace\r\n  git diff --check  \r\n "),
+        expected
+    );
+
+    // Duplicate or unclosed Done-check fails closed to None.
+    assert!(
+        done_check_digest("## Done-check\n```sh\ntrue\n```\n## Done-check\n```sh\ntrue\n```")
+            .is_none()
+    );
+    assert!(done_check_digest("## Done-check\n```sh\ntrue\n").is_none());
+    assert!(done_check_digest("## Outcome\n\nNo done check here.\n").is_none());
+
+    // Optional RV1 callout fields Spec, Priority, Settlement are preserved cleanly.
+    let parsed = parse_issue_body(lf, &["task".into()]);
+    assert_eq!(parsed.analysis.dialect, BodyDialect::RedtapeHand);
+    assert!(parsed.analysis.unknown_ranges.is_empty());
+    assert_eq!(parsed.analysis.spec.as_deref(), Some("spec/redtape.yaml"));
+    assert_eq!(parsed.analysis.priority.as_deref(), Some("prio:p1"));
+    assert_eq!(parsed.analysis.settlement.as_deref(), Some("agent"));
+}
+
+#[test]
+fn redtape_fold_supports_replaces_pin_chains_and_task_digest_receipts() {
+    let old_digest = "1".repeat(64);
+    let mid_digest = "2".repeat(64);
+    let new_digest = "3".repeat(64);
+    let base = "b".repeat(40);
+    let holder = ClaimHolder {
+        claimer: "alice/box".into(),
+        author: "alice".into(),
+        comment_id: 10,
+        last_activity: "2026-12-18T10:00:00Z".into(),
+    };
+    let mk_pin = |id: i64, digest: &str, replaces: Option<i64>, edited: bool| IssueCommentRecord {
+        id,
+        author: "alice".into(),
+        author_type: Some("User".into()),
+        association: "MEMBER".into(),
+        created_at: "2026-12-18T10:01:00Z".into(),
+        updated_at: if edited {
+            "2026-12-18T10:02:00Z".into()
+        } else {
+            "2026-12-18T10:01:00Z".into()
+        },
+        body: format!(
+            "Pin.\n\n<!-- btl-pin v1 {{\"task\":\"sdk#issue-42\",\"claim\":10,\"claimer\":\"alice/box\",\"digest\":\"{digest}\",\"base\":\"{base}\",\"replaces\":{}}} -->",
+            replaces
+                .map(|r| r.to_string())
+                .unwrap_or_else(|| "null".into())
+        ),
+    };
+
+    // Valid 3-link linear replaces chain: 20 -> 25 -> 30
+    let chain = vec![
+        mk_pin(25, &mid_digest, Some(20), false),
+        mk_pin(20, &old_digest, None, false),
+        mk_pin(30, &new_digest, Some(25), false),
+    ];
+    let head = fold_redtape_pin("sdk#issue-42", &new_digest, &holder, &chain, &[])
+        .expect("linear replaces chain must resolve");
+    assert_eq!(head.comment_id, 30);
+    assert_eq!(head.replaces, Some(25));
+    assert_eq!(head.digest, new_digest);
+
+    // Forked chain (two pins replacing 20) fails closed.
+    let forked = vec![
+        mk_pin(20, &old_digest, None, false),
+        mk_pin(25, &mid_digest, Some(20), false),
+        mk_pin(30, &new_digest, Some(20), false),
+    ];
+    assert!(fold_redtape_pin("sdk#issue-42", &new_digest, &holder, &forked, &[]).is_none());
+
+    // Unchained duplicate pin (two replaces: null) fails closed.
+    let unchained = vec![
+        mk_pin(20, &old_digest, None, false),
+        mk_pin(25, &new_digest, None, false),
+    ];
+    assert!(fold_redtape_pin("sdk#issue-42", &new_digest, &holder, &unchained, &[]).is_none());
+
+    // Edited earlier pin in chain fails closed.
+    let edited_chain = vec![
+        mk_pin(20, &old_digest, None, true),
+        mk_pin(25, &new_digest, Some(20), false),
+    ];
+    assert!(fold_redtape_pin("sdk#issue-42", &new_digest, &holder, &edited_chain, &[]).is_none());
+
+    // Task-Digest trailer receipt and fail marker receipt from github-actions[bot]
+    let fail_marker = IssueCommentRecord {
+        id: 40,
+        author: "github-actions[bot]".into(),
+        author_type: Some("Bot".into()),
+        association: "NONE".into(),
+        created_at: "2026-12-18T11:00:00Z".into(),
+        updated_at: "2026-12-18T11:00:00Z".into(),
+        body: format!(
+            "Failed on {base}.\n\n<!-- task-receipt-fail v1 {{\"issue\":42,\"sha\":\"{base}\",\"digest\":\"{new_digest}\"}} -->"
+        ),
+    };
+    let failed = fold_redtape_receipt(42, std::slice::from_ref(&fail_marker), &[])
+        .expect("fail marker receipt must parse");
+    assert!(!failed.passed);
+    assert!(failed.matches_digest(&new_digest));
+
+    let trailer_receipt = IssueCommentRecord {
+        id: 45,
+        author: "github-actions[bot]".into(),
+        author_type: Some("Bot".into()),
+        association: "NONE".into(),
+        created_at: "2026-12-18T11:10:00Z".into(),
+        updated_at: "2026-12-18T11:10:00Z".into(),
+        body: format!("Task: #42\nTask-Digest: {new_digest}\nCommit: {base}\nStatus: passed\n"),
+    };
+    let untrusted_user = IssueCommentRecord {
+        id: 50,
+        author: "random-user".into(),
+        author_type: Some("User".into()),
+        association: "NONE".into(),
+        created_at: "2026-12-18T11:20:00Z".into(),
+        updated_at: "2026-12-18T11:20:00Z".into(),
+        body: format!("Task: #42\nTask-Digest: {old_digest}\nCommit: {base}\nStatus: failed\n"),
+    };
+    let receipt = fold_redtape_receipt(42, &[fail_marker, trailer_receipt, untrusted_user], &[])
+        .expect("trailer receipt must parse and ignore untrusted user");
+    assert!(receipt.passed);
+    assert_eq!(receipt.comment_id, 45);
+    assert_eq!(receipt.task_digest.as_deref(), Some(new_digest.as_str()));
+    assert!(receipt.matches_digest(&new_digest));
+}
+
+#[test]
+fn tolerant_result_block_and_task_digest_extractors_handle_agent_variations() {
+    let digest = "a".repeat(64);
+    let head = "d".repeat(40);
+    let text = format!(
+        "Prompt template:\nRESULT\nstatus: ok|blocked\ntask-digest: <64-hex>\nEND RESULT\n\nFinal run:\r\n```text\r\n**RESULT**\r\n- **Status:** `ok`\r\n- Task: #42\r\n- Task_Digest: `{}`\r\n- Head: {head}\r\n- Checks: cargo test => pass\r\n- PR: https://github.com/org/repo/pull/99\r\n- Gaps: none\r\n**END RESULT**\r\n```\r\n\r\nTask-Digest: {digest}\r\n",
+        digest.to_uppercase()
+    );
+    let blocks = parse_result_blocks(&text);
+    assert_eq!(blocks.len(), 2);
+    let last = parse_result_block(&text).expect("last block");
+    assert_eq!(last.status.as_deref(), Some("ok"));
+    assert_eq!(last.task.as_deref(), Some("#42"));
+    assert_eq!(last.task_digest.as_deref(), Some(digest.as_str()));
+    assert_eq!(last.head.as_deref(), Some(head.as_str()));
+    assert_eq!(last.checks, vec!["cargo test => pass"]);
+    assert_eq!(
+        last.pr.as_deref(),
+        Some("https://github.com/org/repo/pull/99")
+    );
+    assert_eq!(last.gaps.as_deref(), Some("none"));
+
+    let trailers = extract_task_digests(&text);
+    assert_eq!(trailers.len(), 1);
+    assert!(trailers[0].valid);
+    assert_eq!(trailers[0].digest, digest);
+    assert!(trailers[0].task_ref.is_none());
+
+    let scoped = extract_task_digests(&format!(
+        "Task-Digest: #42 {digest}\nTask-Digest: bad-digest\n<!-- Task-Digest: {} -->\n",
+        "c".repeat(64)
+    ));
+    assert_eq!(scoped.len(), 2);
+    assert_eq!(scoped[0].task_ref.as_deref(), Some("#42"));
+    assert!(scoped[0].valid);
+    assert!(!scoped[1].valid);
+}

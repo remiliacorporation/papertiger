@@ -6,8 +6,9 @@ use crate::{
 };
 use papertiger_core::{
     BriefContext, BriefInputs, BriefRequest, NativeInstructions, PtError, PtResult, PublicIssue,
-    RepoSlug, SessionInfo, VerifiedTarget, WorkerBrief, WorkerPolicy, now_rfc3339,
-    parse_issue_body, render_public_brief, sha256_hex, validate_branch, validate_oid,
+    RepoSlug, SessionInfo, VerifiedTarget, WorkerBrief, WorkerPolicy, done_check_command_digest,
+    done_check_digest, now_rfc3339, parse_issue_body, render_public_brief, sha256_hex,
+    validate_branch, validate_oid,
 };
 use papertiger_store::Store;
 use std::collections::BTreeMap;
@@ -67,16 +68,23 @@ fn verify_issue(
         return Err(stale());
     }
     let derived_native = if policy == WorkerPolicy::Redtape {
-        let parsed = parse_issue_body(o.raw_body.as_deref().ok_or_else(stale)?, &o.labels);
+        let raw_body = o.raw_body.as_deref().ok_or_else(stale)?;
+        let parsed = parse_issue_body(raw_body, &o.labels);
         let check = parsed.analysis.done_check.ok_or_else(stale)?;
+        let check_digest = done_check_digest(raw_body)
+            .unwrap_or_else(|| done_check_command_digest(&check.command));
         if !parsed.analysis.needs.is_empty() {
             return Err(stale());
         }
         if let Some(native) = explicit_native {
             if native.body_sha256 != o.body_digest
                 || native.check != check.command
-                || Some(native.expected_exit) != check.exit
+                || native.expected_exit != check.exit.unwrap_or(0)
                 || native.match_text != check.match_text
+                || native.task_digest_trailer.as_deref().is_some_and(|t| {
+                    t.strip_prefix("Task-Digest: ")
+                        .is_none_or(|d| !d.eq_ignore_ascii_case(&check_digest))
+                })
             {
                 return Err(stale());
             }
@@ -84,17 +92,11 @@ fn verify_issue(
         } else {
             Some(NativeInstructions {
                 body_sha256: o.body_digest.clone(),
-                claim: format!(
-                    "Claim #{n} on {repo} before editing (`bun stack/sweatshop/src/bt-entry.ts task claim {n} --github` or post a btl-claim v1 claim comment for task {n}).",
-                    n = key.number,
-                    repo = key.repository.full_name,
-                ),
-                pin: format!(
-                    "Pin failing Done-check on base before editing (`bun stack/sweatshop/src/bt-entry.ts task pin {} --github`).",
-                    key.number,
-                ),
+                claim: None,
+                pin: None,
                 task_trailer: format!("Task: #{}", key.number),
-                pin_trailer: "Pin: <comment-id>".into(),
+                task_digest_trailer: Some(format!("Task-Digest: {check_digest}")),
+                pin_trailer: None,
                 check: check.command,
                 expected_exit: check.exit.unwrap_or(0),
                 match_text: check.match_text,

@@ -1464,29 +1464,58 @@ fn brief_verifies_selected_branch_and_refuses_stale_or_private_work() {
     snap.body = Some(body.into());
     gh.state.lock().unwrap().issues.insert((1, 1), snap.clone());
     sync_repository(&mut st, &s, &gh, repo).unwrap();
-    // Auto-detected Redtape policy derives native instructions straight from verified live issue!
+    // Auto-detected Redtape policy derives zero-btl Task-Digest instructions straight from verified live issue!
     let auto_redtape = crate::verified_brief(&st, &s, &gh, repo, &minimal).unwrap();
+    let expected_digest = papertiger_core::done_check_digest(body).unwrap();
     assert!(
         auto_redtape.markdown.contains("Task: #1")
+            && auto_redtape
+                .markdown
+                .contains(&format!("Task-Digest: {expected_digest}"))
+            && !auto_redtape.markdown.contains("bt-entry.ts")
+            && !auto_redtape.markdown.contains("btl-claim")
+            && !auto_redtape.markdown.contains("Pin:")
             && !auto_redtape.markdown.contains("Task: org/demo#1")
             && !auto_redtape.markdown.contains("Use Refs")
             && auto_redtape.markdown.contains("expect exit 0")
             && auto_redtape.markdown.contains("git diff --check")
+            && auto_redtape
+                .markdown
+                .contains("git rev-parse --is-inside-work-tree")
+            && auto_redtape.markdown.contains("RESULT\n")
+            && auto_redtape.markdown.contains("END RESULT")
     );
+    // Explicit --policy plain works cleanly even on redtape_hand/redtape_form issues!
+    let mut plain_override = minimal.clone();
+    plain_override.instructions.policy = Some(papertiger_core::WorkerPolicy::Plain);
+    let plain_on_redtape = crate::verified_brief(&st, &s, &gh, repo, &plain_override).unwrap();
+    assert!(
+        plain_on_redtape
+            .markdown
+            .contains("Use Refs, never auto-close.")
+    );
+    assert!(!plain_on_redtape.markdown.contains("bt-entry.ts"));
+
     req.instructions.policy = Some(papertiger_core::WorkerPolicy::Redtape);
     req.instructions.native = Some(papertiger_core::NativeInstructions {
         body_sha256: papertiger_core::sha256_hex(body.as_bytes()),
-        claim: "Claim in review thread".into(),
-        pin: "Pin before editing".into(),
+        claim: Some("Claim in review thread".into()),
+        pin: Some("Pin before editing".into()),
         task_trailer: "Task: org/demo#1".into(),
-        pin_trailer: format!("Pin: {}", "a".repeat(40)),
+        task_digest_trailer: Some(format!("Task-Digest: {expected_digest}")),
+        pin_trailer: Some(format!("Pin: {}", "a".repeat(40))),
         check: "git diff --check".into(),
         expected_exit: 0,
         match_text: None,
     });
     let native = crate::verified_brief(&st, &s, &gh, repo, &req).unwrap();
     assert!(
-        native.markdown.contains("Task: org/demo#1") && native.markdown.contains("expect exit 0")
+        native.markdown.contains("Task: org/demo#1")
+            && native
+                .markdown
+                .contains(&format!("Task-Digest: {expected_digest}"))
+            && native.markdown.contains("Pin: ")
+            && native.markdown.contains("expect exit 0")
     );
     req.instructions.native.as_mut().unwrap().expected_exit = 1;
     assert!(crate::verified_brief(&st, &s, &gh, repo, &req).is_err());
@@ -1494,6 +1523,67 @@ fn brief_verifies_selected_branch_and_refuses_stale_or_private_work() {
     assert!(
         st.brief_inputs(1, repo, req.instructions.effective_policy())
             .is_err()
+    );
+}
+
+#[test]
+fn swoop_flags_open_pr_with_stale_task_digest_and_parses_result_block() {
+    let current_body = "## What\nDocument setup\n\n## Done-check\n\n```sh\ncargo test --workspace\n```\n\nExit 0.\n";
+    let current_digest = papertiger_core::done_check_digest(current_body).unwrap();
+    let stale_digest = papertiger_core::done_check_command_digest("cargo test --lib");
+
+    let mut fresh_pr = pull_json(10);
+    fresh_pr["body"] = json!(format!(
+        "Task: #348\nTask-Digest: {current_digest}\n\n```text\nRESULT\nstatus: ok\ntask: #348\ntask-digest: {current_digest}\nchecks: cargo test --workspace => pass\nEND RESULT\n```"
+    ));
+
+    let mut stale_pr = pull_json(11);
+    stale_pr["body"] = json!(format!(
+        "Task: #348\nTask-Digest: {stale_digest}\n\nRESULT\nstatus: ok\ntask: #348\ntask-digest: {stale_digest}\nEND RESULT\n"
+    ));
+
+    let mut r = pull_runner(&[fresh_pr, stale_pr]);
+    let mut issue = rest_issue("org/repo", 348, 6991062935);
+    issue["body"] = json!(current_body);
+    r.set(
+        "repos/org/repo/issues?state=open&per_page=100",
+        json!([[issue]]),
+    );
+    r.set("repos/org/repo/issues/348", issue);
+
+    let report = swoop(&GhCliTransport::new(r), &swoop_request()).unwrap();
+    let m_fresh = report
+        .members
+        .iter()
+        .find(|m| m.detail.pull.number == 10)
+        .expect("fresh PR");
+    let m_stale = report
+        .members
+        .iter()
+        .find(|m| m.detail.pull.number == 11)
+        .expect("stale PR");
+
+    assert!(m_fresh.stale_task_digests.is_empty());
+    assert_eq!(m_fresh.task_digests, vec![current_digest.clone()]);
+    assert_eq!(
+        m_fresh
+            .result
+            .as_ref()
+            .and_then(|res| res.status.as_deref()),
+        Some("ok")
+    );
+
+    assert_eq!(m_stale.stale_task_digests.len(), 1);
+    assert_eq!(m_stale.stale_task_digests[0].issue, "org/repo#348");
+    assert_eq!(m_stale.stale_task_digests[0].pr_digest, stale_digest);
+    assert_eq!(
+        m_stale.stale_task_digests[0].issue_digest.as_deref(),
+        Some(current_digest.as_str())
+    );
+    assert!(m_stale.gaps.iter().any(|g| g.contains("stale Task-Digest")));
+    assert_eq!(
+        m_stale.next_action,
+        "re-verify against updated Done-check (stale Task-Digest)"
     );
 }
 
