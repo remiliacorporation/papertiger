@@ -18,14 +18,15 @@ mod tests;
 pub use digest::{Sha256, chain_commitment, hash_file_sha256, sha256_hex, validate_sha256};
 pub use error::{ErrorCode, PtError, PtResult};
 pub use issue_body::{
-    BodyAnalysis, BodyDialect, DoneCheck, IssueFormat, parse_issue_body,
-    render_redtape_rv1_markdown,
+    BodyAnalysis, BodyDialect, DoneCheck, IssueFormat, done_check_command_digest,
+    done_check_digest, parse_issue_body, render_redtape_rv1_markdown,
 };
 pub use model::*;
 pub use privacy::{Leak, LeakClass, find_leak, require_leak_free};
 pub use redtape_fold::{
     ClaimFold, ClaimHolder, ClaimProgress, IssueCommentRecord, RedtapePin, RedtapeReceipt,
-    fold_redtape_claims, fold_redtape_pin, fold_redtape_receipt, trusted_commenter,
+    ResultBlock, TaskDigestTrailer, extract_task_digests, fold_redtape_claims, fold_redtape_pin,
+    fold_redtape_receipt, parse_result_block, parse_result_blocks, trusted_commenter,
 };
 pub use time::{
     ParsedTimestamp, build_uuid_v7, format_rfc3339_utc_millis, new_uuid_v7, now_rfc3339,

@@ -567,6 +567,25 @@ fn render_agent(outcome: &Outcome) -> String {
                         run.context, run.app_id, run.verdict, run.at, run.url
                     );
                 }
+                if let Some(ref res) = m.result
+                    && let Some(ref status) = res.status
+                {
+                    let _ = writeln!(out, "  result: status={status}");
+                }
+                for stale in &m.stale_task_digests {
+                    let current = stale
+                        .issue_digest
+                        .as_deref()
+                        .map(|d| &d[..12.min(d.len())])
+                        .unwrap_or("none");
+                    let _ = writeln!(
+                        out,
+                        "  stale Task-Digest {}: pr={} issue={}",
+                        stale.issue,
+                        &stale.pr_digest[..12.min(stale.pr_digest.len())],
+                        current
+                    );
+                }
                 for gap in &m.gaps {
                     let _ = writeln!(out, "  gap: {gap:?}");
                 }

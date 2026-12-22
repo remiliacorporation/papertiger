@@ -5,8 +5,11 @@ use crate::{
     pulls::{ChangedFile, CheckReport, PullDetail, QueuedRun, Requirement, Review, evaluate},
 };
 use papertiger_core::{
-    IssueState, PtError, PtResult, RepoSlug, format_rfc3339_utc_millis, now_rfc3339,
-    now_unix_millis, parse_issue_body, parse_rfc3339, sha256_hex,
+    IssueState, PtError, PtResult, RepoSlug, done_check_digest, format_rfc3339_utc_millis,
+    now_rfc3339, now_unix_millis, parse_issue_body, parse_rfc3339, sha256_hex,
+};
+pub use papertiger_core::{
+    ResultBlock, TaskDigestTrailer, extract_task_digests, parse_result_block, parse_result_blocks,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -72,6 +75,13 @@ pub struct CandidateOwner {
     pub login: String,
     pub source: String,
 }
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StaleTaskDigest {
+    pub issue: String,
+    pub pr_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue_digest: Option<String>,
+}
 #[derive(Debug, Clone, Serialize)]
 pub struct Member {
     pub detail: PullDetail,
@@ -89,6 +99,12 @@ pub struct Member {
     pub oldest_dependency: Option<String>,
     pub receipt: String,
     pub run_age_seconds: Option<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub task_digests: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stale_task_digests: Vec<StaleTaskDigest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<ResultBlock>,
 }
 #[derive(Debug, Clone, Serialize)]
 pub struct Cluster {
@@ -163,31 +179,60 @@ fn cache(snapshot: &serde_json::Value) -> PtResult<BTreeMap<i64, PullSnapshot>> 
     }
     Ok(found)
 }
+fn resolve_issue_locator(repo: &str, reference: &str) -> Option<String> {
+    let cleaned = reference
+        .trim()
+        .trim_matches('`')
+        .split_whitespace()
+        .next()?;
+    let locator = if cleaned.starts_with('#') {
+        format!("{repo}{cleaned}")
+    } else if let Some((slug, n)) = cleaned
+        .strip_prefix("https://github.com/")
+        .and_then(|s| s.split_once("/issues/"))
+    {
+        format!("{slug}#{n}")
+    } else {
+        cleaned.into()
+    };
+    let (slug, n) = RepoSlug::issue(&locator).ok()?;
+    Some(format!("{}#{n}", slug.as_str().to_ascii_lowercase()))
+}
+
 fn links(repo: &str, body: &str) -> BTreeSet<String> {
     let mut found = BTreeSet::new();
-    for line in body.lines() {
+    for raw_line in body.lines() {
+        let mut line = raw_line.trim();
+        while let Some(rest) = line
+            .strip_prefix('>')
+            .or_else(|| line.strip_prefix("- "))
+            .or_else(|| line.strip_prefix("* "))
+        {
+            line = rest.trim_start();
+        }
         let Some(reference) = line
             .strip_prefix("Task: ")
+            .or_else(|| line.strip_prefix("task: "))
             .or_else(|| line.strip_prefix("Refs "))
             .or_else(|| line.strip_prefix("Refs: "))
         else {
             continue;
         };
-        let locator = if reference.starts_with('#') {
-            format!("{repo}{reference}")
-        } else if let Some((slug, n)) = reference
-            .strip_prefix("https://github.com/")
-            .and_then(|s| s.split_once("/issues/"))
-        {
-            format!("{slug}#{n}")
-        } else {
-            reference.into()
-        };
-        if let Ok((slug, n)) = RepoSlug::issue(&locator) {
-            found.insert(format!("{}#{n}", slug.as_str().to_ascii_lowercase()));
+        if let Some(locator) = resolve_issue_locator(repo, reference) {
+            found.insert(locator);
         }
     }
+    if let Some(result) = parse_result_block(body)
+        && let Some(task) = result.task.as_deref()
+        && let Some(locator) = resolve_issue_locator(repo, task)
+    {
+        found.insert(locator);
+    }
     found
+}
+
+fn is_hex64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 fn normalized(value: &str) -> String {
     value
@@ -495,12 +540,82 @@ pub fn swoop(gh: &dyn GitHubTransport, req: &SwoopRequest) -> PtResult<SwoopRepo
         let mut outcomes = BTreeSet::new();
         let mut oldest = None;
         let mut linked_open = false;
+        let result = parse_result_block(&p.body);
+        let digest_trailers = extract_task_digests(&p.body);
+        let mut task_digests = Vec::new();
+        let mut scoped_digests = BTreeMap::<String, String>::new();
+        let mut unscoped_digest: Option<String> = None;
+        for trailer in &digest_trailers {
+            if !trailer.valid {
+                local.push(format!("invalid Task-Digest trailer: {}", trailer.digest));
+                continue;
+            }
+            if !task_digests.contains(&trailer.digest) {
+                task_digests.push(trailer.digest.clone());
+            }
+            if let Some(ref task_ref) = trailer.task_ref {
+                if let Some(loc) = resolve_issue_locator(repo, task_ref) {
+                    scoped_digests.insert(loc, trailer.digest.clone());
+                }
+            } else {
+                unscoped_digest = Some(trailer.digest.clone());
+            }
+        }
+        if let Some(ref res_digest) = result.as_ref().and_then(|r| r.task_digest.clone()) {
+            let trimmed = res_digest.trim();
+            if is_hex64(trimmed) {
+                let lower = trimmed.to_ascii_lowercase();
+                if !task_digests.contains(&lower) {
+                    task_digests.push(lower.clone());
+                }
+                if unscoped_digest.is_none() {
+                    unscoped_digest = Some(lower);
+                }
+            } else if !trimmed.eq_ignore_ascii_case("none")
+                && !(trimmed.starts_with('<') && trimmed.ends_with('>'))
+            {
+                local.push(format!("invalid task-digest in RESULT block: {trimmed}"));
+            }
+        }
+
+        let mut stale_task_digests = Vec::new();
         for locator in linked.keys() {
             let Some(s) = observations.get(locator) else {
                 local.push(format!("unresolved link {locator}"));
                 continue;
             };
             linked_open |= s.state == IssueState::Open;
+            if p.merged_at.is_none()
+                && p.state == IssueState::Open
+                && let Some(pr_digest) = scoped_digests.get(locator).or(unscoped_digest.as_ref())
+            {
+                let issue_digest = s.body.as_deref().and_then(done_check_digest);
+                match issue_digest {
+                    Some(current) if current.eq_ignore_ascii_case(pr_digest) => {}
+                    Some(current) => {
+                        local.push(format!(
+                            "stale Task-Digest for {locator}: PR has {} but issue Done-check is {}",
+                            &pr_digest[..12],
+                            &current[..12]
+                        ));
+                        stale_task_digests.push(StaleTaskDigest {
+                            issue: locator.clone(),
+                            pr_digest: pr_digest.clone(),
+                            issue_digest: Some(current),
+                        });
+                    }
+                    None => {
+                        local.push(format!(
+                            "stale Task-Digest for {locator}: issue has no valid Done-check"
+                        ));
+                        stale_task_digests.push(StaleTaskDigest {
+                            issue: locator.clone(),
+                            pr_digest: pr_digest.clone(),
+                            issue_digest: None,
+                        });
+                    }
+                }
+            }
             if let Some(people) = s.assignees.data() {
                 owners.extend(people.iter().map(|user| CandidateOwner {
                     login: user.clone(),
@@ -689,6 +804,9 @@ pub fn swoop(gh: &dyn GitHubTransport, req: &SwoopRequest) -> PtResult<SwoopRepo
             oldest_dependency: oldest.map(|t| t.to_canonical_utc_millis()),
             receipt,
             run_age_seconds,
+            task_digests,
+            stale_task_digests,
+            result,
         });
     }
     let moved = !reads
@@ -722,6 +840,8 @@ pub fn swoop(gh: &dyn GitHubTransport, req: &SwoopRequest) -> PtResult<SwoopRepo
             "verify exact pushed-SHA receipt"
         } else if moved || m.gaps.iter().any(|g| g.contains("moved")) {
             "refresh moved head"
+        } else if !m.stale_task_digests.is_empty() {
+            "re-verify against updated Done-check (stale Task-Digest)"
         } else if m.overlap_unknown {
             "investigate missing access or scope"
         } else if collisions.contains(&m.detail.pull.number) {
