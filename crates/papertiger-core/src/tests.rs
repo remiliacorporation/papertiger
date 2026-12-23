@@ -461,20 +461,25 @@ fn privacy_covers_unc_temp_drives_home_mount_uuid_and_session_forms() {
 #[test]
 fn done_check_digest_normalizes_crlf_whitespace_and_preserves_rv1_callouts() {
     let lf = "> **Task:** `align-digest`\n> **Spec:** `spec/redtape.yaml`\n> **Priority:** `prio:p1`\n> **Model:** `t2` · **Settlement:** `agent` · **Size:** `S`\n> **Needs:** none\n\n## What\n\nAlign digest computation.\n\n## Done-check\n\n```sh\n  cargo test --workspace\n  git diff --check  \n```\n\nExit 0.\n";
-    let crlf_h3 = "### What\r\n\r\nAlign digest computation.\r\n\r\n### Done-check\r\n\r\n```bash\r\n\r\n  cargo test --workspace\r\n  git diff --check  \r\n\r\n```\r\n\r\nExit 2, matching `ok`.\r\n";
+    let crlf_h3 = "### What\r\n\r\nAlign digest computation.\r\n\r\n### Done-check\r\n\r\n```sh\r\n  cargo test --workspace\r\n  git diff --check  \r\n```\r\n\r\nExit 0.\r\n";
 
-    let expected = sha256_hex(b"cargo test --workspace\n  git diff --check");
+    let expected =
+        sha256_hex(b"```sh\n  cargo test --workspace\n  git diff --check  \n```\n\nExit 0.");
     assert_eq!(done_check_digest(lf).as_deref(), Some(expected.as_str()));
     assert_eq!(
         done_check_digest(crlf_h3).as_deref(),
         Some(expected.as_str())
     );
     assert_eq!(
-        done_check_command_digest(" \r\n cargo test --workspace\r\n  git diff --check  \r\n "),
+        done_check_command_digest(
+            " \r\n```sh\r\n  cargo test --workspace\r\n  git diff --check  \r\n```\r\n\r\nExit 0.\r\n "
+        ),
         expected
     );
 
-    // Duplicate or unclosed Done-check fails closed to None.
+    // Tilde fence, lowercase heading, duplicate, or unclosed Done-check fails closed to None (matching task-contract.mjs).
+    assert!(done_check_digest("## Done-check\n~~~sh\ntrue\n~~~\n").is_none());
+    assert!(done_check_digest("## done-check\n```sh\ntrue\n```\n").is_none());
     assert!(
         done_check_digest("## Done-check\n```sh\ntrue\n```\n## Done-check\n```sh\ntrue\n```")
             .is_none()

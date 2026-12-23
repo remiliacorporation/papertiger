@@ -544,39 +544,224 @@ fn done_check(section: &Section) -> Option<DoneCheck> {
     })
 }
 
-/// Compute the canonical lowercase hex SHA-256 digest of a `Done-check` command body.
+/// Compute the canonical lowercase hex SHA-256 digest of a raw `## Done-check` section body.
 ///
-/// Exact normalization rule (aligned with `remilia-sdk`'s `doneCheckDigest()`):
-/// 1. Normalize line endings: replace CRLF (`\r\n`) and standalone CR (`\r`) with LF (`\n`).
+/// Exact normalization rule (aligned byte-for-byte with `remilia-sdk`'s `task-contract.mjs`):
+/// 1. Replace CRLF (`\r\n`) with LF (`\n`).
 /// 2. Trim leading and trailing whitespace (`.trim()`).
 /// 3. Hash the resulting UTF-8 bytes with SHA-256 and return 64 lowercase hexadecimal digits.
-pub fn done_check_command_digest(command: &str) -> String {
-    let normalized = command.replace("\r\n", "\n").replace('\r', "\n");
+pub fn done_check_command_digest(section_or_command: &str) -> String {
+    let normalized = section_or_command.replace("\r\n", "\n");
     crate::sha256_hex(normalized.trim().as_bytes())
 }
 
-/// Extract the `## Done-check` or `### Done-check` command body from a GitHub issue body
-/// and return its canonical lowercase hex SHA-256 digest.
-///
-/// Normalization rule (aligned with `remilia-sdk`'s `doneCheckDigest()`):
-/// - Strips HTML comments outside code fences and locates the unique `## Done-check` or
-///   `### Done-check` heading (returns `None` if absent, duplicated, unclosed, or ambiguous).
-/// - Extracts the fenced command body (ignoring trailing `Exit N` / matcher lines outside the
-///   fence), or the unfenced command body when no fence is used.
-/// - Normalizes CRLF (`\r\n`) / CR (`\r`) to LF (`\n`), trims leading and trailing whitespace,
-///   and returns the 64-character lowercase hex SHA-256 of the UTF-8 bytes.
-pub fn done_check_digest(body: &str) -> Option<String> {
-    let scanned = scan(body);
-    if scanned.unclosed {
+fn tc_fence_delimiter(line: &str) -> Option<(u8, usize, &str)> {
+    let text = line.trim_start_matches(' ');
+    if line.len() - text.len() > 3 {
         return None;
     }
-    let mut done_sections = scanned.sections.iter().filter(|s| s.name == "done-check");
-    let section = done_sections.next()?;
+    let first = *text.as_bytes().first()?;
+    if !matches!(first, b'`' | b'~') {
+        return None;
+    }
+    let n = text.bytes().take_while(|b| *b == first).count();
+    (n >= 3).then_some((first, n, &text[n..]))
+}
+
+fn tc_strip_comments(line: &str, in_comment: &mut bool) -> String {
+    let mut out = String::new();
+    let mut offset = 0;
+    while offset < line.len() {
+        if *in_comment {
+            let Some(end) = line[offset..].find("-->") else {
+                break;
+            };
+            offset += end + 3;
+            *in_comment = false;
+        } else if let Some(idx) = line[offset..].find("<!--") {
+            out.push_str(&line[offset..offset + idx]);
+            offset += idx + 4;
+            *in_comment = true;
+        } else {
+            out.push_str(&line[offset..]);
+            break;
+        }
+    }
+    out
+}
+
+fn tc_heading(line: &str) -> Option<&str> {
+    let level = line.bytes().take_while(|b| *b == b'#').count();
+    if !matches!(level, 2 | 3) {
+        return None;
+    }
+    let rest = &line[level..];
+    if !rest.starts_with([' ', '\t']) {
+        return None;
+    }
+    let name = rest.trim();
+    (!name.is_empty()).then_some(name)
+}
+
+fn tc_is_exit_prefix(line: &str) -> bool {
+    line == "Exit"
+        || line
+            .strip_prefix("Exit")
+            .is_some_and(|rest| rest.chars().next().is_some_and(char::is_whitespace))
+}
+
+fn tc_parse_exit(line: &str) -> Option<u8> {
+    let rest = line.strip_prefix("Exit ")?;
+    let trimmed = rest.trim_end_matches([' ', '\t']);
+    let pin = trimmed.strip_suffix('.').unwrap_or(trimmed);
+    let digits = if let Some((n, pattern)) = pin.split_once(", matching ") {
+        let pattern = pattern.strip_prefix('`')?.strip_suffix('`')?;
+        if pattern.contains('`') || pattern.contains('\n') {
+            return None;
+        }
+        n
+    } else {
+        pin
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u8>().ok()
+}
+
+/// Extract and validate the `## Done-check` or `### Done-check` section from a GitHub issue body
+/// and return its canonical lowercase hex SHA-256 digest matching `remilia-sdk`'s
+/// `stack/redtape/scripts/task-contract.mjs` (`doneCheckDigest()`).
+pub fn done_check_digest(body: &str) -> Option<String> {
+    let normalized = body.replace("\r\n", "\n");
+    let mut sections: Vec<(String, Vec<String>)> = Vec::new();
+    let mut fence: Option<(u8, usize)> = None;
+    let mut in_comment = false;
+
+    for line in normalized.split('\n') {
+        let raw = if let Some((ch, len)) = fence {
+            if tc_fence_delimiter(line)
+                .is_some_and(|(c, n, tail)| c == ch && n >= len && tail.trim().is_empty())
+            {
+                fence = None;
+            }
+            line.to_owned()
+        } else {
+            let visible = tc_strip_comments(line, &mut in_comment);
+            if let Some((ch, len, tail)) = tc_fence_delimiter(&visible)
+                && !(ch == b'`' && tail.contains('`'))
+            {
+                fence = Some((ch, len));
+                visible
+            } else if let Some(name) = tc_heading(&visible) {
+                sections.push((name.to_owned(), Vec::new()));
+                continue;
+            } else {
+                visible
+            }
+        };
+        if let Some((_, lines)) = sections.last_mut() {
+            lines.push(raw);
+        }
+    }
+
+    let mut done_sections = sections.iter().filter(|(name, _)| name == "Done-check");
+    let (_, lines) = done_sections.next()?;
     if done_sections.next().is_some() {
         return None;
     }
-    let check = done_check(section)?;
-    Some(done_check_command_digest(&check.command))
+    let section_raw = lines.join("\n");
+    let section_trimmed = section_raw.trim();
+    if section_trimmed.is_empty() || section_trimmed == "_No response_" {
+        return None;
+    }
+
+    let mut sec_fence: Option<(u8, usize)> = None;
+    let mut block_count = 0usize;
+    let mut block_char = 0u8;
+    let mut block_lang = String::new();
+    let mut block_lines: Vec<&str> = Vec::new();
+    let mut text_parts: Vec<String> = Vec::new();
+    let mut cur_text: Vec<&str> = Vec::new();
+
+    for line in section_trimmed.split('\n') {
+        if let Some((ch, len)) = sec_fence {
+            if tc_fence_delimiter(line)
+                .is_some_and(|(c, n, tail)| c == ch && n >= len && tail.trim().is_empty())
+            {
+                sec_fence = None;
+            } else {
+                block_lines.push(line);
+            }
+        } else if let Some((ch, len, tail)) = tc_fence_delimiter(line)
+            && !(ch == b'`' && tail.contains('`'))
+        {
+            let content = cur_text.join("\n").trim().to_owned();
+            if !content.is_empty() {
+                text_parts.push(content);
+            }
+            cur_text.clear();
+            block_count += 1;
+            if block_count > 1 {
+                return None;
+            }
+            block_char = ch;
+            block_lang = tail
+                .trim()
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            sec_fence = Some((ch, len));
+        } else {
+            cur_text.push(line);
+        }
+    }
+    if sec_fence.is_some() {
+        return None;
+    }
+    let tail_text = cur_text.join("\n").trim().to_owned();
+    if !tail_text.is_empty() {
+        text_parts.push(tail_text);
+    }
+
+    if block_count == 1
+        && (block_char != b'`'
+            || !matches!(
+                block_lang.as_str(),
+                "" | "sh" | "bash" | "zsh" | "shell" | "console"
+            ))
+    {
+        return None;
+    }
+
+    let outside: Vec<&str> = text_parts.iter().flat_map(|p| p.split('\n')).collect();
+    let exits: Vec<&str> = outside
+        .iter()
+        .copied()
+        .filter(|l| tc_is_exit_prefix(l))
+        .collect();
+    if exits.len() > 1 {
+        return None;
+    }
+    if let Some(exit_line) = exits.first() {
+        tc_parse_exit(exit_line)?;
+    }
+    let command = if block_count == 1 {
+        block_lines.join("\n")
+    } else {
+        outside
+            .into_iter()
+            .filter(|l| exits.first().is_none_or(|e| l != e))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let command = command.trim();
+    if command.is_empty() || command == "_No response_" {
+        return None;
+    }
+
+    Some(crate::sha256_hex(section_trimmed.as_bytes()))
 }
 
 fn split_scope_label(value: &str) -> Option<(&str, &str)> {
