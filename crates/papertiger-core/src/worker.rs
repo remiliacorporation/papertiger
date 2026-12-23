@@ -456,7 +456,7 @@ pub fn render_public_brief(c: &WorkContract, context: &BriefContext) -> PtResult
         })
         .unwrap_or("none");
     out.push_str(&format!(
-        "\nEnd your final report with a machine-readable result block:\n\n```text\nRESULT\nstatus: ok|blocked|partial\nbase: {base}\nhead: <40-hex-sha>\ntask: {task_line}\ntask-digest: {digest_line}\nchecks: <command => pass|fail|skipped>\npr: <url-or-none>\ngaps: <none-or-summary>\nEND RESULT\n```\n",
+        "\nEnd your final report with a machine-readable result block (aligned with `remilia-sdk/stack/redtape/scripts/result-record.mjs`):\n\n```text\nRESULT\nstatus: done|partial|split|blocked|failed\ntask: {task_line}\ndigest: {digest_line}\npr: <url-or-none>\nhead: <40-hex-sha>\nbase: {base}\nchecks: <command => pass|fail|skipped>\nsummary: <one-line-outcome>\nnext: <single-next-action-or-none>\nEND RESULT\n```\n",
         base = target.base,
     ));
     if out.contains("<!--")
